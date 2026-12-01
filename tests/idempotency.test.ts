@@ -1,3 +1,6 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
 import express, { type RequestHandler } from 'express';
 import type { ParamsDictionary } from 'express-serve-static-core';
 import type { ParsedQs } from 'qs';
@@ -67,8 +70,16 @@ describe('requestHashOf', () => {
 });
 
 describe('idempotent', () => {
-  it('Idempotency-Key 가 없거나 형식이 틀리면 400 VALIDATION_FAILED, 처리하지 않는다', async () => {
-    for (const key of [undefined, '', 'a'.repeat(65), 'bad/slash', 'has space']) {
+  it('Idempotency-Key 가 없거나 UUID v4 가 아니면 400 VALIDATION_FAILED, 처리하지 않는다', async () => {
+    for (const key of [
+      undefined,
+      '',
+      'abc',
+      'has space',
+      // UUID 모양이지만 v4 가 아님 (버전 자리가 1)
+      '5f0c2a8e-7b1d-1c3e-9a6f-2d8b1e4c7a90',
+      `${KEY}0`,
+    ]) {
       const req = request(makeApp()).post('/payments').send({ code: 'K7' });
       const res = await (key === undefined ? req : req.set('Idempotency-Key', key));
 
@@ -166,6 +177,73 @@ describe('idempotent', () => {
       KEY,
       requestHashOf('POST', '/payments', { code: 'K7' }),
     );
+  });
+
+  it('대소문자만 다른 UUID 는 같은 키로 본다', async () => {
+    await request(makeApp())
+      .post('/payments')
+      .set('Idempotency-Key', KEY.toUpperCase())
+      .send({ code: 'K7' });
+
+    expect(store.beginIdempotentRequest).toHaveBeenCalledWith(
+      USER_ID,
+      KEY,
+      requestHashOf('POST', '/payments', { code: 'K7' }),
+    );
+  });
+
+  it('앱이 연결을 끊어도 표시를 지우지 않고, 처리가 끝나면 첫 응답을 저장한다', async () => {
+    let disconnected!: () => void;
+    const clientGone = new Promise<void>((resolve) => {
+      disconnected = resolve;
+    });
+    // 결제 처리 중에 앱이 끊고, 그 뒤에 결제가 성공하는 상황
+    pay.mockImplementation(async (_req, res) => {
+      res.on('close', () => disconnected());
+      await clientGone;
+      res.status(201).json({ id: 5821, total: 4800 });
+    });
+
+    const server = makeApp().listen(0);
+    const { port } = server.address() as AddressInfo;
+    try {
+      const req = http.request({
+        port,
+        method: 'POST',
+        path: '/payments',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': KEY },
+      });
+      req.on('error', () => undefined);
+      req.end(JSON.stringify({ code: 'K7' }));
+      await vi.waitFor(() => expect(pay).toHaveBeenCalled());
+      req.destroy();
+
+      await vi.waitFor(() => expect(store.saveIdempotentResponse).toHaveBeenCalledTimes(1));
+      expect(store.saveIdempotentResponse).toHaveBeenCalledWith(
+        USER_ID,
+        KEY,
+        requestHashOf('POST', '/payments', { code: 'K7' }),
+        { statusCode: 201, body: { id: 5821, total: 4800 } },
+      );
+      expect(store.releaseIdempotentRequest).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+
+  it('json 없이 응답이 끝나면(res.end) 저장하지 않고 표시를 지운다', async () => {
+    pay.mockImplementation((_req, res) => {
+      res.status(204).end();
+    });
+
+    const res = await request(makeApp())
+      .post('/payments')
+      .set('Idempotency-Key', KEY)
+      .send({ code: 'K7' });
+
+    expect(res.status).toBe(204);
+    await vi.waitFor(() => expect(store.releaseIdempotentRequest).toHaveBeenCalledTimes(1));
+    expect(store.saveIdempotentResponse).not.toHaveBeenCalled();
   });
 
   it('응답 저장이 실패해도 응답은 보낸다 (결제는 이미 끝났으니까)', async () => {

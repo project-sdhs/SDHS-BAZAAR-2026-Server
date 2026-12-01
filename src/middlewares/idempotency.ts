@@ -18,8 +18,8 @@ export const IDEMPOTENCY_HEADER = 'Idempotency-Key';
 /** 저장해 둔 첫 응답을 다시 보낼 때 붙이는 헤더 */
 export const REPLAYED_HEADER = 'Idempotent-Replayed';
 
-/** 영문 · 숫자 · - _ . : 만, 1~64자 */
-const KEY_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/;
+/** API 문서: Idempotency-Key 는 UUID v4 (앱이 요청마다 새로 만들어요) */
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /** 객체 키 순서와 상관없이 같은 내용이면 같은 문자열이 되게 바꿔요. */
 function stableJson(value: unknown): string {
@@ -47,11 +47,12 @@ export function requestHashOf(method: string, url: string, body: unknown): strin
  * 중복 요청 막기 (SRV-11). 결제 · 충전처럼 두 번 처리되면 안 되는 요청에 붙여요.
  * requireAppAuth (+ validateRequest) 다음에 붙여요. 사용자별로 키를 나눠요.
  *
- * - Idempotency-Key 헤더가 없거나 형식이 틀리면 400 VALIDATION_FAILED
+ * - Idempotency-Key 헤더가 없거나 UUID v4 가 아니면 400 VALIDATION_FAILED
  * - 같은 키 · 같은 요청이 처리 중이면 409 IDEMPOTENCY_IN_PROGRESS
  * - 같은 키 · 다른 요청(본문 · 주소가 다름)이면 422 VALIDATION_FAILED
  * - 같은 키 · 같은 요청이 이미 성공했으면 처리하지 않고 첫 응답을 그대로 (Idempotent-Replayed: true)
  * - 성공(2xx)한 응답만 24시간 저장해요. 실패(4xx · 5xx)하면 표시를 지워서 같은 키로 다시 시도할 수 있어요.
+ * - 앱이 연결을 끊어도 표시를 지우지 않아요. 처리가 끝나면 그 결과를 저장해서, 재시도에 첫 응답을 돌려줘요.
  *
  * @example
  * paymentRouter.post('/', requireAppAuth, validateRequest({ body }), idempotent, createPayment);
@@ -63,15 +64,14 @@ export const idempotent: RequestHandler<
   ParsedQs,
   AppAuthLocals
 > = async (req, res, next) => {
-  const key = req.get(IDEMPOTENCY_HEADER);
-  if (key === undefined || !KEY_PATTERN.test(key)) {
+  const header = req.get(IDEMPOTENCY_HEADER);
+  if (header === undefined || !UUID_V4.test(header)) {
     throw new BadRequestError({
-      fields: {
-        [IDEMPOTENCY_HEADER]:
-          '영문 · 숫자 · - _ . : 로 된 1~64자 값이 필요해요. (요청마다 새 UUID)',
-      },
+      fields: { [IDEMPOTENCY_HEADER]: '요청마다 새로 만든 UUID v4 가 필요해요.' },
     });
   }
+  // 대소문자만 다른 UUID 는 같은 키로 봐요.
+  const key = header.toLowerCase();
 
   const { userId } = res.locals.auth;
   const requestHash = requestHashOf(req.method, req.originalUrl, req.body);
@@ -120,8 +120,10 @@ export const idempotent: RequestHandler<
     return res;
   };
 
-  // json 을 거치지 않고 끝나거나 연결이 끊기면 표시를 지워요. (안 지워도 30초 뒤 사라져요)
-  res.on('close', () => {
+  // json 을 거치지 않고 응답이 끝난 경우(예: res.end())에만 표시를 지워요.
+  // 앱이 타임아웃으로 연결을 끊어도(close) 핸들러는 끝까지 돌고 res.json 을 부르니까,
+  // 거기서 첫 응답을 저장해야 재시도가 결제를 한 번 더 하지 않아요. (핸들러가 멈추면 표시는 30초 뒤 사라져요)
+  res.on('finish', () => {
     if (!settled) {
       settled = true;
       releaseIdempotentRequest(userId, key, requestHash).catch((error: unknown) => {
