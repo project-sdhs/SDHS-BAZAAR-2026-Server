@@ -5,7 +5,7 @@ import * as classTeacherRepository from '../repositories/class-teacher.repositor
 import * as schoolMemberRepository from '../repositories/school-member.repository.js';
 
 /** 한 부스에 역할이 여러 개면 이 순서로 하나만 남겨요. */
-const BOOTH_ROLE_PRIORITY: readonly BoothRole[] = ['class_leader', 'teacher', 'cashier'];
+const BOOTH_ROLE_PRIORITY: readonly BoothRole[] = ['class_leader', 'cashier'];
 
 /** 부스별로 가장 높은 역할 하나만 남기고 부스 id 순으로 정렬해요. */
 function mergeBooths(booths: readonly OperatingBooth[]): OperatingBooth[] {
@@ -26,10 +26,11 @@ function mergeBooths(booths: readonly OperatingBooth[]): OperatingBooth[] {
 
 /**
  * 회원의 역할 · 범위를 DB 에서 계산해요. (요청마다)
- * - 명부(school_members)에 없거나 삭제됐으면 visitor. 캐셔 지정은 명부와 상관없이 따로 봐요.
- * - 선생님: class_teachers 의 담당 반 → 그 반들의 부스를 teacher 로 운영
- * - 반장: 자기 반의 부스를 class_leader 로 운영
- * - 캐셔: booth_cashiers 에 지정된 부스를 cashier 로 운영
+ * - accountType: 명부(school_members)에 없거나 삭제됐으면 visitor, 있으면 student · teacher
+ * - 선생님: role teacher. class_teachers 의 담당 반만 가져요. (부스 운영은 안 해요)
+ * - 반장: role class_leader. 자기 반의 부스를 class_leader 로 운영해요.
+ * - 캐셔: booth_cashiers 에 지정된 부스를 cashier 로 운영해요. 반장이 아니면 role cashier
+ * - 그 밖에는 role student (방문객도 student)
  */
 export async function computeAppScope(user: User): Promise<AppScope> {
   const member =
@@ -41,48 +42,38 @@ export async function computeAppScope(user: User): Promise<AppScope> {
     await appScopeRepository.findCashierBoothIds(user.id)
   ).map((boothId) => ({ boothId, role: 'cashier' }));
 
-  if (!member) {
-    return {
-      role: 'visitor',
-      schoolMemberId: null,
-      classId: null,
-      teacherClassIds: [],
-      operatingBooths: mergeBooths(cashierBooths),
-    };
-  }
-
-  if (member.memberType === 'teacher') {
+  if (member?.memberType === 'teacher') {
     const teacherClassIds = [
       ...new Set(
         (await classTeacherRepository.findBySchoolMemberId(member.id)).map((row) => row.classId),
       ),
     ].sort((a, b) => a - b);
-    const teacherBooths: OperatingBooth[] = (
-      await appScopeRepository.findBoothsByClassIds(teacherClassIds)
-    ).map(({ boothId }) => ({ boothId, role: 'teacher' }));
 
     return {
       role: 'teacher',
+      accountType: 'teacher',
       schoolMemberId: member.id,
       classId: null,
       teacherClassIds,
-      operatingBooths: mergeBooths([...teacherBooths, ...cashierBooths]),
+      operatingBooths: mergeBooths(cashierBooths),
     };
   }
 
-  const isClassLeader = member.isClassLeader && member.classId !== null;
+  const classId = member?.classId ?? null;
+  const isClassLeader = member !== null && member.isClassLeader && classId !== null;
   const leaderBooths: OperatingBooth[] =
-    isClassLeader && member.classId !== null
-      ? (await appScopeRepository.findBoothsByClassIds([member.classId])).map(({ boothId }) => ({
+    isClassLeader && classId !== null
+      ? (await appScopeRepository.findBoothsByClassIds([classId])).map(({ boothId }) => ({
           boothId,
           role: 'class_leader',
         }))
       : [];
 
   return {
-    role: isClassLeader ? 'class_leader' : 'student',
-    schoolMemberId: member.id,
-    classId: member.classId,
+    role: isClassLeader ? 'class_leader' : cashierBooths.length > 0 ? 'cashier' : 'student',
+    accountType: member ? 'student' : 'visitor',
+    schoolMemberId: member?.id ?? null,
+    classId,
     teacherClassIds: [],
     operatingBooths: mergeBooths([...leaderBooths, ...cashierBooths]),
   };

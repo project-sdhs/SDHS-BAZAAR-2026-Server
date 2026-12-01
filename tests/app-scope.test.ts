@@ -93,11 +93,12 @@ beforeEach(() => {
 });
 
 describe('computeAppScope', () => {
-  it('명부에 없는 회원은 visitor 이고 운영 부스가 없다', async () => {
+  it('명부에 없는 회원은 role student · accountType visitor 이고 운영 부스가 없다', async () => {
     const scope = await computeAppScope(makeUser({ schoolMemberId: null }));
 
     expect(scope).toEqual({
-      role: 'visitor',
+      role: 'student',
+      accountType: 'visitor',
       schoolMemberId: null,
       classId: null,
       teacherClassIds: [],
@@ -106,10 +107,15 @@ describe('computeAppScope', () => {
     expect(members.findById).not.toHaveBeenCalled();
   });
 
-  it('명부에서 삭제된 회원(findById → null)도 visitor', async () => {
+  it('명부에서 삭제된 회원(findById → null)도 accountType visitor', async () => {
     members.findById.mockResolvedValue(null);
 
-    expect(await computeAppScope(makeUser())).toMatchObject({ role: 'visitor', classId: null });
+    expect(await computeAppScope(makeUser())).toMatchObject({
+      role: 'student',
+      accountType: 'visitor',
+      schoolMemberId: null,
+      classId: null,
+    });
   });
 
   it('일반 학생은 student 이고 자기 반만 갖는다 (반 부스는 운영 못 함)', async () => {
@@ -117,6 +123,7 @@ describe('computeAppScope', () => {
 
     expect(scope).toEqual({
       role: 'student',
+      accountType: 'student',
       schoolMemberId: 500,
       classId: 8,
       teacherClassIds: [],
@@ -132,37 +139,41 @@ describe('computeAppScope', () => {
 
     expect(scope).toMatchObject({
       role: 'class_leader',
+      accountType: 'student',
       classId: 8,
       operatingBooths: [{ boothId: 23, role: 'class_leader' }],
     });
     expect(scopes.findBoothsByClassIds).toHaveBeenCalledWith([8]);
   });
 
-  it('캐셔 지정은 명부와 상관없이 그 부스만 cashier 로 운영한다 (방문객 · 학생 모두)', async () => {
+  it('캐셔로 지정된 학생 · 방문객은 role cashier 이고 그 부스만 운영한다', async () => {
     scopes.findCashierBoothIds.mockResolvedValue([31]);
 
     const visitor = await computeAppScope(makeUser({ schoolMemberId: null }));
     const student = await computeAppScope(makeUser());
 
+    expect(visitor).toMatchObject({ role: 'cashier', accountType: 'visitor' });
+    expect(student).toMatchObject({ role: 'cashier', accountType: 'student' });
     for (const scope of [visitor, student]) {
       expect(scope.operatingBooths).toEqual([{ boothId: 31, role: 'cashier' }]);
     }
     expect(scopes.findCashierBoothIds).toHaveBeenCalledWith(1042);
   });
 
-  it('한 부스에 역할이 겹치면 반장이 이기고, 부스 id 순으로 정렬한다', async () => {
+  it('캐셔인 반장은 role class_leader, 한 부스에 겹치면 반장이 이기고 부스 id 순으로 정렬한다', async () => {
     members.findById.mockResolvedValue(makeMember({ isClassLeader: true }));
     scopes.findCashierBoothIds.mockResolvedValue([32, 23]);
 
     const scope = await computeAppScope(makeUser());
 
+    expect(scope.role).toBe('class_leader');
     expect(scope.operatingBooths).toEqual([
       { boothId: 23, role: 'class_leader' },
       { boothId: 32, role: 'cashier' },
     ]);
   });
 
-  it('선생님은 담당 반(중복 제거 · 정렬)과 그 반들의 부스를 teacher 로 갖는다', async () => {
+  it('선생님은 담당 반(중복 제거 · 정렬)만 갖고 부스는 운영하지 않는다', async () => {
     members.findById.mockResolvedValue(makeMember({ memberType: 'teacher', classId: null }));
     classTeachers.findBySchoolMemberId.mockResolvedValue([
       { classId: 9 },
@@ -174,16 +185,14 @@ describe('computeAppScope', () => {
 
     expect(scope).toEqual({
       role: 'teacher',
+      accountType: 'teacher',
       schoolMemberId: 500,
       classId: null,
       teacherClassIds: [8, 9],
-      operatingBooths: [
-        { boothId: 23, role: 'teacher' },
-        { boothId: 31, role: 'teacher' },
-        { boothId: 32, role: 'teacher' },
-      ],
+      operatingBooths: [],
     });
     expect(classTeachers.findBySchoolMemberId).toHaveBeenCalledWith(500);
+    expect(scopes.findBoothsByClassIds).not.toHaveBeenCalled();
   });
 
   it('반이 없는 반장 표시는 반장으로 보지 않는다', async () => {
@@ -199,6 +208,7 @@ describe('computeAppScope', () => {
 describe('canOperateBooth · canManageClass', () => {
   const leader: AppScope = {
     role: 'class_leader',
+    accountType: 'student',
     schoolMemberId: 500,
     classId: 8,
     teacherClassIds: [],
@@ -212,11 +222,18 @@ describe('canOperateBooth · canManageClass', () => {
     expect(canOperateBooth(leader, 23)).toBe(true);
     expect(canOperateBooth(leader, 32)).toBe(true);
     expect(canOperateBooth(leader, 99)).toBe(false);
-    expect(canOperateBooth(leader, 32, ['class_leader', 'teacher'])).toBe(false);
+    expect(canOperateBooth(leader, 32, ['class_leader'])).toBe(false);
   });
 
   it('반은 그 반 반장 · 담당 선생님만 관리한다', () => {
-    const teacher: AppScope = { ...leader, role: 'teacher', classId: null, teacherClassIds: [9] };
+    const teacher: AppScope = {
+      ...leader,
+      role: 'teacher',
+      accountType: 'teacher',
+      classId: null,
+      teacherClassIds: [9],
+      operatingBooths: [],
+    };
     const student: AppScope = { ...leader, role: 'student' };
 
     expect(canManageClass(leader, 8)).toBe(true);
@@ -244,15 +261,16 @@ describe('loadAppScope · requireBoothRole · requireClassRole', () => {
       res.json({ role: res.locals.scope.role });
     };
     app.get('/me/scope', fakeAuth, loadAppScope, ok);
-    app.patch('/booths/:boothId/pause', fakeAuth, loadAppScope, requireBoothRole(), ok);
-    app.put(
-      '/booths/:boothId/cashiers',
+    app.patch('/booths/:id/ordering', fakeAuth, loadAppScope, requireBoothRole(), ok);
+    app.patch(
+      '/booths/:id/leader-only',
       fakeAuth,
       loadAppScope,
-      requireBoothRole('boothId', ['class_leader', 'teacher']),
+      requireBoothRole('id', ['class_leader']),
       ok,
     );
-    app.get('/classes/:classId/members', fakeAuth, loadAppScope, requireClassRole(), ok);
+    app.get('/classes/:id/members', fakeAuth, loadAppScope, requireClassRole(), ok);
+    app.post('/classes/:id/members/:userId/role', fakeAuth, loadAppScope, requireClassRole(), ok);
     app.use(errorHandler);
     return app;
   }
@@ -270,22 +288,35 @@ describe('loadAppScope · requireBoothRole · requireClassRole', () => {
   it('운영하는 부스면 통과, 아니면 403 FORBIDDEN', async () => {
     members.findById.mockResolvedValue(makeMember({ isClassLeader: true }));
 
-    const own = await request(appWithScope()).patch('/booths/23/pause');
-    const other = await request(appWithScope()).patch('/booths/31/pause');
+    const own = await request(appWithScope()).patch('/booths/23/ordering');
+    const other = await request(appWithScope()).patch('/booths/31/ordering');
 
     expect(own.status).toBe(200);
     expect(other.status).toBe(403);
     expect(other.body).toMatchObject({ code: 'FORBIDDEN' });
   });
 
-  it('역할을 정하면 캐셔는 막힌다 (캐셔 지정은 반장 · 선생님만)', async () => {
+  it('roles 를 정하면 그 역할만 통과한다 (캐셔는 반장 전용에서 막힘)', async () => {
     scopes.findCashierBoothIds.mockResolvedValue([31]);
 
-    const pause = await request(appWithScope()).patch('/booths/31/pause');
-    const assign = await request(appWithScope()).put('/booths/31/cashiers');
+    const ordering = await request(appWithScope()).patch('/booths/31/ordering');
+    const leaderOnly = await request(appWithScope()).patch('/booths/31/leader-only');
 
-    expect(pause.status).toBe(200);
-    expect(assign.status).toBe(403);
+    expect(ordering.status).toBe(200);
+    expect(leaderOnly.status).toBe(403);
+  });
+
+  it('선생님은 담당 반 부스라도 부스 운영은 403, 담당 반의 캐셔 지정은 통과한다', async () => {
+    members.findById.mockResolvedValue(makeMember({ memberType: 'teacher', classId: null }));
+    classTeachers.findBySchoolMemberId.mockResolvedValue([{ classId: 8 }]);
+
+    const ordering = await request(appWithScope()).patch('/booths/23/ordering');
+    const assign = await request(appWithScope()).post('/classes/8/members/1051/role');
+    const otherClass = await request(appWithScope()).post('/classes/9/members/1051/role');
+
+    expect(ordering.status).toBe(403);
+    expect(assign.status).toBe(200);
+    expect(otherClass.status).toBe(403);
   });
 
   it('반은 그 반 반장 · 담당 선생님만 통과한다', async () => {
@@ -302,11 +333,11 @@ describe('loadAppScope · requireBoothRole · requireClassRole', () => {
 
   it('경로의 id 가 양의 정수가 아니면 400 VALIDATION_FAILED', async () => {
     for (const id of ['abc', '0', '-1', '1.5']) {
-      const res = await request(appWithScope()).patch(`/booths/${id}/pause`);
+      const res = await request(appWithScope()).patch(`/booths/${id}/ordering`);
       expect(res.status, id).toBe(400);
       expect(res.body, id).toMatchObject({
         code: 'VALIDATION_FAILED',
-        fields: { boothId: expect.any(String) as string },
+        fields: { id: expect.any(String) as string },
       });
     }
   });
