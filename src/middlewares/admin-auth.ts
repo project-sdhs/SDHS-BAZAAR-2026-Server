@@ -15,8 +15,8 @@ import type { AdminAccount } from '../models/admin-account.model.js';
 import * as adminAccountRepository from '../repositories/admin-account.repository.js';
 import { ForbiddenError, UnauthorizedError } from '../utils/http-error.js';
 
-/** 세션 id(sid)를 담는 쿠키 이름 */
-export const ADMIN_SESSION_COOKIE = 'bazaar_admin_sid';
+/** 세션 id 를 담는 쿠키 이름 (API 문서 공통 규칙 3 · 보안 스키마 in: cookie, name: sid) */
+export const ADMIN_SESSION_COOKIE = 'sid';
 
 /** 백오피스가 바꾸는 요청(POST · PUT · PATCH · DELETE)마다 보내야 하는 CSRF 토큰 헤더 */
 export const CSRF_HEADER = 'x-csrf-token';
@@ -26,6 +26,9 @@ const SESSION_ID = /^[A-Za-z0-9_-]{43}$/;
 
 /** 읽기만 하는 요청. 이 밖의 메서드는 Origin · CSRF 토큰을 확인해요. */
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/** Origin · CSRF 토큰이 맞지 않을 때 사용자에게 보여 줄 문장 */
+const REQUEST_CHECK_FAILED = '요청을 확인하지 못했어요. 새로고침한 뒤 다시 시도해 주세요.';
 
 /** 인증을 통과한 요청에서 컨트롤러가 쓰는 값 (res.locals.admin) */
 export interface AdminAuth {
@@ -42,7 +45,7 @@ export interface AdminAuthLocals {
 function cookieOptions(): CookieOptions {
   return {
     httpOnly: true, // 화면의 JavaScript 가 쿠키를 읽지 못하게 (XSS 로 세션을 훔쳐 가지 못하게)
-    secure: process.env.NODE_ENV === 'production', // 운영에서는 https 로만 보내요
+    secure: true, // https 로만 보내요 (공통 규칙 3). 브라우저는 http://localhost 에서도 Secure 쿠키를 받아 줘요
     sameSite: 'lax', // 다른 사이트에서 보내는 POST 에는 쿠키가 붙지 않아요
     path: '/',
   };
@@ -97,22 +100,42 @@ function safeEqual(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+/** 바꾸는 요청(POST · PUT · PATCH · DELETE)의 Origin(없으면 Referer)이 백오피스 주소가 아니면 403 */
+function checkOrigin(req: Request): void {
+  if (SAFE_METHODS.has(req.method)) {
+    return;
+  }
+  const origin = requestOrigin(req);
+  if (!origin || !getAdminWebOrigins().has(origin)) {
+    throw new ForbiddenError({ message: REQUEST_CHECK_FAILED });
+  }
+}
+
+/**
+ * 세션 없이 Origin 만 확인하는 미들웨어. 로그인(POST /admin/auth/google)처럼 아직 세션이 없는 API 에 붙여요.
+ * 바꾸는 요청의 Origin(없으면 Referer)이 ADMIN_WEB_ORIGINS 에 없으면 403 FORBIDDEN
+ *
+ * @example
+ * adminAuthRouter.post('/google', requireAdminOrigin, loginWithGoogle);
+ */
+export const requireAdminOrigin: RequestHandler = (req, _res, next) => {
+  checkOrigin(req);
+  next();
+};
+
 /**
  * CSRF(사이트 간 요청 위조) 막기: 바꾸는 요청은 두 가지를 모두 확인해요.
  * 1. Origin(없으면 Referer)이 ADMIN_WEB_ORIGINS 에 있는 백오피스 주소인지
  * 2. X-CSRF-Token 헤더가 이 세션의 csrfToken 과 같은지 (로그인 응답 · GET /admin/me 로 받은 값)
  */
 function checkCsrf(req: Request, session: AdminSession): void {
-  const origin = requestOrigin(req);
-  if (!origin || !getAdminWebOrigins().has(origin)) {
-    throw new ForbiddenError({ message: '허용되지 않은 곳에서 온 요청이에요.' });
+  checkOrigin(req);
+  if (SAFE_METHODS.has(req.method)) {
+    return;
   }
-
   const token = req.get(CSRF_HEADER);
   if (!token || !safeEqual(token, session.csrfToken)) {
-    throw new ForbiddenError({
-      message: 'CSRF 토큰이 맞지 않아요. 페이지를 새로고침한 뒤 다시 시도해 주세요.',
-    });
+    throw new ForbiddenError({ message: REQUEST_CHECK_FAILED });
   }
 }
 
@@ -152,9 +175,7 @@ export const requireAdminSession: RequestHandler<
     throw new UnauthorizedError({ message: '사용할 수 없는 관리자 계정이에요.' });
   }
 
-  if (!SAFE_METHODS.has(req.method)) {
-    checkCsrf(req, session);
-  }
+  checkCsrf(req, session);
 
   res.locals.admin = { account, session, sessionId };
   next();

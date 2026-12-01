@@ -7,6 +7,7 @@ import {
   ADMIN_SESSION_COOKIE,
   clearAdminSessionCookie,
   CSRF_HEADER,
+  requireAdminOrigin,
   requireAdminSession,
   setAdminSessionCookie,
   type AdminAuthLocals,
@@ -55,7 +56,9 @@ function appWithAdminAuth() {
     res.json({ id: res.locals.admin.account.id });
   };
   app.get('/admin/me', requireAdminSession, handler);
-  app.post('/admin/me', requireAdminSession, handler);
+  for (const method of ['post', 'put', 'patch', 'delete'] as const) {
+    app[method]('/admin/me', requireAdminSession, handler);
+  }
   app.use(errorHandler);
   return app;
 }
@@ -136,6 +139,10 @@ describe('requireAdminSession', () => {
     for (const res of [deleted, disabled]) {
       expect(res.status).toBe(401);
       expect(res.body).toMatchObject({ code: 'UNAUTHORIZED' });
+      // 세션을 지웠으니 브라우저 쿠키도 지워요.
+      expect(setCookies(res).join()).toMatch(
+        new RegExp(`${ADMIN_SESSION_COOKIE}=;.*Expires=Thu, 01 Jan 1970`),
+      );
     }
     expect(sessions.deleteAdminSession).toHaveBeenCalledTimes(2);
     expect(sessions.deleteAdminSession).toHaveBeenCalledWith(SESSION_ID);
@@ -176,6 +183,47 @@ describe('requireAdminSession', () => {
     for (const res of [noOrigin, otherSite]) {
       expect(res.status).toBe(403);
       expect(res.body).toMatchObject({ code: 'FORBIDDEN' });
+      expect(String((res.body as { message: string }).message)).not.toMatch(/CSRF/i);
+    }
+  });
+
+  it('Origin 이 틀리면 Referer 가 맞아도 403 (Origin 이 있으면 Origin 만 본다)', async () => {
+    const res = await request(appWithAdminAuth())
+      .post('/admin/me')
+      .set('Cookie', SESSION_COOKIE)
+      .set('Origin', 'https://evil.example.com')
+      .set('Referer', `${ADMIN_WEB}/booths/23`)
+      .set(CSRF_HEADER, CSRF_TOKEN);
+
+    expect(res.status).toBe(403);
+  });
+
+  it('Origin: null · 포트만 다름 · http/https 만 다른 주소는 403', async () => {
+    for (const origin of ['null', 'http://localhost:5174', 'https://localhost:5173']) {
+      const res = await request(appWithAdminAuth())
+        .post('/admin/me')
+        .set('Cookie', SESSION_COOKIE)
+        .set('Origin', origin)
+        .set(CSRF_HEADER, CSRF_TOKEN);
+
+      expect(res.status, origin).toBe(403);
+    }
+  });
+
+  it('POST 말고 PUT · PATCH · DELETE 도 CSRF 토큰이 없으면 403, 있으면 통과', async () => {
+    for (const method of ['put', 'patch', 'delete'] as const) {
+      const blocked = await request(appWithAdminAuth())
+        [method]('/admin/me')
+        .set('Cookie', SESSION_COOKIE)
+        .set('Origin', ADMIN_WEB);
+      const allowed = await request(appWithAdminAuth())
+        [method]('/admin/me')
+        .set('Cookie', SESSION_COOKIE)
+        .set('Origin', ADMIN_WEB)
+        .set(CSRF_HEADER, CSRF_TOKEN);
+
+      expect(blocked.status, method).toBe(403);
+      expect(allowed.status, method).toBe(200);
     }
   });
 
@@ -189,6 +237,7 @@ describe('requireAdminSession', () => {
 
       expect(res.status, String(token)).toBe(403);
       expect(res.body, String(token)).toMatchObject({ code: 'FORBIDDEN' });
+      expect(String((res.body as { message: string }).message)).not.toMatch(/CSRF/i);
     }
   });
 
@@ -220,22 +269,17 @@ describe('세션 쿠키 설정', () => {
     return app;
   }
 
-  it('로그인 쿠키는 HttpOnly · SameSite=Lax · 12시간', async () => {
+  it('로그인 쿠키는 이름 sid · HttpOnly · Secure · SameSite=Lax · 12시간 (개발에서도 Secure)', async () => {
+    vi.stubEnv('NODE_ENV', 'development');
     const [cookie] = setCookies(await request(cookieApp()).get('/login'));
 
-    expect(cookie).toContain(`${ADMIN_SESSION_COOKIE}=${SESSION_ID}`);
+    expect(ADMIN_SESSION_COOKIE).toBe('sid');
+    expect(cookie).toContain(`sid=${SESSION_ID}`);
     expect(cookie).toContain('Max-Age=43200');
     expect(cookie).toContain('Path=/');
     expect(cookie).toContain('HttpOnly');
-    expect(cookie).toContain('SameSite=Lax');
-    expect(cookie).not.toContain('Secure');
-  });
-
-  it('운영(production)에서는 Secure 를 붙여 https 로만 보낸다', async () => {
-    vi.stubEnv('NODE_ENV', 'production');
-
-    const [cookie] = setCookies(await request(cookieApp()).get('/login'));
     expect(cookie).toContain('Secure');
+    expect(cookie).toContain('SameSite=Lax');
   });
 
   it('로그아웃은 같은 이름 · 경로의 쿠키를 지운다', async () => {
@@ -244,6 +288,51 @@ describe('세션 쿠키 설정', () => {
     expect(cookie).toMatch(
       new RegExp(`^${ADMIN_SESSION_COOKIE}=; Path=/; Expires=Thu, 01 Jan 1970`),
     );
+    expect(cookie).toContain('Secure');
+  });
+});
+
+describe('requireAdminOrigin (세션 없이 Origin 만, 예: 로그인)', () => {
+  beforeEach(() => {
+    vi.stubEnv('ADMIN_WEB_ORIGINS', ADMIN_WEB);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  function loginApp() {
+    const app = express();
+    app.post('/admin/auth/google', requireAdminOrigin, (_req, res) => {
+      res.json({ ok: true });
+    });
+    app.get('/admin/auth/check', requireAdminOrigin, (_req, res) => {
+      res.json({ ok: true });
+    });
+    app.use(errorHandler);
+    return app;
+  }
+
+  it('쿠키 · CSRF 토큰 없이 백오피스 Origin 이면 통과, 아니면 403', async () => {
+    const ok = await request(loginApp()).post('/admin/auth/google').set('Origin', ADMIN_WEB);
+    const referer = await request(loginApp())
+      .post('/admin/auth/google')
+      .set('Referer', `${ADMIN_WEB}/login`);
+    const other = await request(loginApp())
+      .post('/admin/auth/google')
+      .set('Origin', 'https://evil.example.com');
+    const none = await request(loginApp()).post('/admin/auth/google');
+
+    expect(ok.status).toBe(200);
+    expect(referer.status).toBe(200);
+    expect(other.status).toBe(403);
+    expect(other.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(none.status).toBe(403);
+  });
+
+  it('GET 은 Origin 을 보지 않는다', async () => {
+    const res = await request(loginApp()).get('/admin/auth/check');
+    expect(res.status).toBe(200);
   });
 });
 

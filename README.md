@@ -188,3 +188,5 @@ const paymentId = await withTransaction(async (connection) => {
 - `main`에 직접 push 하지 않아요. PR → 리뷰 → **Squash merge**
 - CI(format · lint · typecheck · test · build)가 통과해야 머지해요.
 - 커밋 메시지는 Conventional Commits: `feat: 부스 목록 API 추가`, `fix: …`, `chore: …`
+
+백오피스(관리자 웹) API는 `requireAdminSession` 을 먼저 연결해요. 쿠키 `sid` 로 Redis 세션을 찾고, 관리자 계정이 삭제 · 사용 중지됐으면 세션과 쿠키를 지워요. 쿠키가 없거나 세션이 만료 · 계정이 막혔으면 401 `UNAUTHORIZED` 예요. POST · PUT · PATCH · DELETE 는 Origin(없으면 Referer)이 `ADMIN_WEB_ORIGINS` 의 백오피스 주소인지, `X-CSRF-Token` 헤더가 세션의 csrfToken 과 같은지까지 확인하고, 아니면 403 `FORBIDDEN` 이에요. 통과하면 컨트롤러에서 `res.locals.admin.account` · `res.locals.admin.session` 을 써요. 로그인(`POST /admin/auth/google`)처럼 세션이 아직 없는 API는 Origin 만 확인하는 `requireAdminOrigin` 을 붙여요. 서버를 켜려면 `.env` 에 `ADMIN_WEB_ORIGINS`(쉼표 구분, 예: `http://localhost:5173`)가 있어야 해요. 브라우저의 preflight(OPTIONS) 요청에는 쿠키가 없으니, CORS 미들웨어가 `requireAdminSession` 보다 먼저 응답을 끝내야 해요.
