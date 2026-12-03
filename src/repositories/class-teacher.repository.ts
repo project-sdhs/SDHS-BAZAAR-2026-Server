@@ -66,3 +66,43 @@ export async function findById(id: number): Promise<ClassTeacher | null> {
 
   return rows.length > 0 ? toClassTeacher(rows[0]) : null;
 }
+
+interface TeacherClassRow extends RowDataPacket {
+  id: number;
+  grade: number;
+  class_no: number;
+  is_homeroom: number;
+}
+
+/** 선생님이 담당하는 반과 담임 여부 (로그인 응답의 teacherClasses) */
+export interface TeacherClass {
+  classId: number;
+  grade: number;
+  classNo: number;
+  homeroom: boolean;
+}
+
+/**
+ * 선생님이 담당하는 반을 반 정보와 함께 조회해요.
+ * 같은 반에 담당 행이 여러 개면 하나의 담임이라도 있으면 homeroom = true 예요.
+ */
+export async function findTeacherClasses(schoolMemberId: number): Promise<TeacherClass[]> {
+  const [rows] = await getPool().execute<TeacherClassRow[]>(
+    `SELECT c.id, c.grade, c.class_no, MAX(ct.is_homeroom) AS is_homeroom
+     FROM class_teachers ct
+     JOIN classes c ON c.id = ct.class_id
+     WHERE ct.school_member_id = ?
+       AND ct.deleted_at IS NULL
+       AND c.deleted_at IS NULL
+     GROUP BY c.id, c.grade, c.class_no
+     ORDER BY c.grade, c.class_no`,
+    [schoolMemberId],
+  );
+
+  return rows.map((row) => ({
+    classId: row.id,
+    grade: row.grade,
+    classNo: row.class_no,
+    homeroom: Number(row.is_homeroom) === 1,
+  }));
+}
