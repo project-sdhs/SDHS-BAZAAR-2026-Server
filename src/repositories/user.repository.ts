@@ -1,4 +1,5 @@
-import type { RowDataPacket } from 'mysql2';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2';
+import type { PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
 import type { AuthProvider, User } from '../models/user.model.js';
@@ -49,6 +50,16 @@ function toUser(row: UserRow): User {
   };
 }
 
+/** 새 회원으로 만들 값 (SRV-18 첫 로그인) */
+export interface NewUser {
+  authProvider: AuthProvider;
+  authSubject: string;
+  email: string | null;
+  googleHostedDomain: string | null;
+  name: string | null;
+  schoolMemberId: number | null;
+}
+
 export async function findAll(): Promise<User[]> {
   const [rows] = await getPool().execute<UserRow[]>(
     `SELECT *
@@ -60,8 +71,14 @@ export async function findAll(): Promise<User[]> {
   return rows.map(toUser);
 }
 
-export async function findById(id: number): Promise<User | null> {
-  const [rows] = await getPool().execute<UserRow[]>(
+/**
+ * id 로 회원 조회. 탈퇴한 회원은 null.
+ * connection 을 넘기면 그 트랜잭션에서 실행해요.
+ */
+export async function findById(id: number, connection?: PoolConnection): Promise<User | null> {
+  const executor = connection ?? getPool();
+
+  const [rows] = await executor.execute<UserRow[]>(
     `SELECT *
      FROM users
      WHERE id = ? AND deleted_at IS NULL
@@ -84,4 +101,88 @@ export async function findByAuth(provider: AuthProvider, subject: string): Promi
   );
 
   return rows.length > 0 ? toUser(rows[0]) : null;
+}
+
+/**
+ * provider · subject 로 회원을 찾아요. 탈퇴한 회원도 돌려줘요.
+ * (탈퇴한 계정으로 다시 가입하지 못하게 로그인에서 확인할 때 써요)
+ *
+ * connection 을 넘기면 같은 트랜잭션에서 실행하고 그 행을 잠가요. (FOR UPDATE)
+ * → 같은 계정으로 동시에 첫 로그인이 와도 회원이 두 번 만들어지지 않게 해요.
+ */
+export async function findByAuthIncludingDeleted(
+  provider: AuthProvider,
+  subject: string,
+  connection?: PoolConnection,
+): Promise<User | null> {
+  const executor = connection ?? getPool();
+
+  const [rows] = await executor.execute<UserRow[]>(
+    `SELECT *
+     FROM users
+     WHERE auth_provider = ?
+       AND auth_subject = ?
+     LIMIT 1
+     ${connection ? 'FOR UPDATE' : ''}`,
+    [provider, subject],
+  );
+
+  return rows.length > 0 ? toUser(rows[0]) : null;
+}
+
+/** 새 회원을 만들고 id 를 돌려줘요. last_login_at 은 지금 시각으로 넣어요. */
+export async function insert(values: NewUser, connection?: PoolConnection): Promise<number> {
+  const executor = connection ?? getPool();
+
+  const [result] = await executor.execute<ResultSetHeader>(
+    `INSERT INTO users
+       (auth_provider, auth_subject, email, google_hosted_domain,
+        name, school_member_id, verified_at, last_login_at)
+     VALUES (?, ?, ?, ?, ?, ?, IF(? IS NULL, NULL, CURRENT_TIMESTAMP(3)), CURRENT_TIMESTAMP(3))`,
+    [
+      values.authProvider,
+      values.authSubject,
+      values.email,
+      values.googleHostedDomain,
+      values.name,
+      values.schoolMemberId,
+      // 명부에 연결한 회원만 "확인된 계정"이라 verified_at 을 지금 시각으로 넣어요.
+      values.schoolMemberId,
+    ],
+  );
+
+  return result.insertId;
+}
+
+/** 로그인한 시각을 남겨요. */
+export async function updateLastLogin(id: number, connection?: PoolConnection): Promise<void> {
+  const executor = connection ?? getPool();
+
+  await executor.execute(
+    `UPDATE users
+     SET last_login_at = CURRENT_TIMESTAMP(3)
+     WHERE id = ? AND deleted_at IS NULL`,
+    [id],
+  );
+}
+
+/**
+ * 학교 명부(school_members)에 연결해요.
+ * 이미 다른 명부에 연결된 회원은 바꾸지 않아요. (관리자가 바꾼 연결을 로그인으로 덮어쓰지 않게)
+ */
+export async function linkSchoolMember(
+  id: number,
+  schoolMemberId: number,
+  connection?: PoolConnection,
+): Promise<void> {
+  const executor = connection ?? getPool();
+
+  await executor.execute(
+    `UPDATE users
+     SET school_member_id = ?, verified_at = CURRENT_TIMESTAMP(3)
+     WHERE id = ?
+       AND school_member_id IS NULL
+       AND deleted_at IS NULL`,
+    [schoolMemberId, id],
+  );
 }
