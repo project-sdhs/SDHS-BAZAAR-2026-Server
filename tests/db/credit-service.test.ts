@@ -300,20 +300,20 @@ describe('SRV-44 충전 · 결제 · 환불 원장 (DB)', () => {
 
     await expect(recordCharge({ userId, chargeRequestId })).rejects.toMatchObject({
       status: 409,
-      code: 'CHARGE_ALREADY_RECORDED',
+      code: 'CONFLICT',
     });
 
     expect(await ledgerOf(userId)).toHaveLength(1);
     expect(await balanceOf(userId)).toBe(10000);
   });
 
-  it('승인 전 충전 요청은 409 CHARGE_NOT_APPROVED 로 막는다', async () => {
+  it('승인 전 충전 요청은 409 CONFLICT 로 막는다', async () => {
     const userId = await createUser(0);
     const chargeRequestId = await createChargeRequest(userId, 10000, 'pending');
 
     await expect(recordCharge({ userId, chargeRequestId })).rejects.toMatchObject({
       status: 409,
-      code: 'CHARGE_NOT_APPROVED',
+      code: 'CONFLICT',
     });
 
     expect(await ledgerOf(userId)).toEqual([]);
@@ -328,7 +328,7 @@ describe('SRV-44 충전 · 결제 · 환불 원장 (DB)', () => {
 
     await expect(recordPayment({ userId, paymentId })).rejects.toMatchObject({
       status: 409,
-      code: 'PAYMENT_ALREADY_RECORDED',
+      code: 'CONFLICT',
     });
 
     expect(await ledgerOf(userId)).toHaveLength(1);
@@ -345,7 +345,7 @@ describe('SRV-44 충전 · 결제 · 환불 원장 (DB)', () => {
 
     await expect(recordRefund({ userId, paymentRefundId: refundId })).rejects.toMatchObject({
       status: 409,
-      code: 'REFUND_ALREADY_RECORDED',
+      code: 'CONFLICT',
     });
 
     expect(await ledgerOf(userId)).toHaveLength(1);
@@ -365,7 +365,7 @@ describe('SRV-44 충전 · 결제 · 환불 원장 (DB)', () => {
 
     await expect(recordRefund({ userId, paymentRefundId: refundId })).rejects.toMatchObject({
       status: 409,
-      code: 'PAYMENT_NOT_REFUNDED',
+      code: 'CONFLICT',
     });
 
     expect(await ledgerOf(userId)).toEqual([]);
@@ -405,7 +405,7 @@ describe('SRV-44 관리자 잔액 조정 (DB)', () => {
     ).rejects.toMatchObject({
       status: 409,
       code: 'INSUFFICIENT_CREDIT',
-      extra: { balance: 5000, amount: 8000, shortfall: 3000 },
+      extra: { balance: 5000, total: 8000, shortfall: 3000 },
     });
 
     expect(await ledgerOf(userId)).toEqual([]);

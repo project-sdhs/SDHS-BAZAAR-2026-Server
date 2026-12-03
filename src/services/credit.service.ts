@@ -91,12 +91,12 @@ interface LedgerDraft {
   reason?: string | null;
 }
 
-/** 사용자 행을 잠그고 지금 잔액을 읽어요. 탈퇴 · 없는 회원이면 404. */
+/** 사용자 행을 잠그고 지금 잔액을 읽어요. 탈퇴 · 없는 회원이면 404 NOT_FOUND. */
 async function lockBalance(connection: PoolConnection, userId: number): Promise<number> {
   const user = await lockUserCredit(connection, userId);
 
   if (!user) {
-    throw new NotFoundError({ code: 'USER_NOT_FOUND', message: '회원을 찾을 수 없어요.' });
+    throw new NotFoundError({ message: '회원을 찾을 수 없어요.' });
   }
 
   return user.creditBalance;
@@ -107,7 +107,6 @@ async function applyEntry(
   connection: PoolConnection,
   draft: LedgerDraft,
   balance: number,
-  insufficientLabel: 'total' | 'amount',
 ): Promise<CreditEntryResult> {
   if (!Number.isSafeInteger(draft.amount) || draft.amount === 0) {
     throw new Error('원장 금액이 0 이거나 JavaScript 안전 정수 범위를 넘었습니다.');
@@ -123,7 +122,7 @@ async function applyEntry(
     throw new ConflictError({
       code: 'INSUFFICIENT_CREDIT',
       message: '크레딧이 부족해요.',
-      extra: { balance, [insufficientLabel]: -draft.amount, shortfall: -balanceAfter },
+      extra: { balance, total: -draft.amount, shortfall: -balanceAfter },
     });
   }
 
@@ -155,9 +154,9 @@ export function recordCharge(input: ChargeCreditInput): Promise<CreditEntryResul
 /**
  * 승인된 충전 요청을 크레딧으로 바꿔요. (이미 트랜잭션 안이면 이걸 불러요)
  *
- * - 충전 요청이 없거나 다른 사람 것이면 404 CHARGE_REQUEST_NOT_FOUND
- * - status 가 approved 가 아니거나 approved_at 이 없으면 409 CHARGE_NOT_APPROVED
- * - 이미 충전 원장이 있으면 409 CHARGE_ALREADY_RECORDED (중복 승인 방지)
+ * - 충전 요청이 없거나 다른 사람 것이면 404 NOT_FOUND
+ * - status 가 approved 가 아니거나 approved_at 이 없으면 409 CONFLICT
+ * - 이미 충전 원장이 있으면 409 CONFLICT (중복 승인 방지)
  */
 export async function recordChargeInTransaction(
   connection: PoolConnection,
@@ -167,26 +166,17 @@ export async function recordChargeInTransaction(
   const request = await lockChargeRequest(connection, input.chargeRequestId);
 
   if (!request || request.userId !== input.userId) {
-    throw new NotFoundError({
-      code: 'CHARGE_REQUEST_NOT_FOUND',
-      message: '충전 요청을 찾을 수 없어요.',
-    });
+    throw new NotFoundError({ message: '충전 요청을 찾을 수 없어요.' });
   }
 
   if (request.status !== 'approved' || request.approvedAt === null) {
-    throw new ConflictError({
-      code: 'CHARGE_NOT_APPROVED',
-      message: '승인된 충전 요청만 크레딧으로 바꿀 수 있어요.',
-    });
+    throw new ConflictError({ message: '승인된 충전 요청만 크레딧으로 바꿀 수 있어요.' });
   }
 
   const recorded = await findLedgerEntryIdBySource(connection, 'charge', request.id);
 
   if (recorded !== null) {
-    throw new ConflictError({
-      code: 'CHARGE_ALREADY_RECORDED',
-      message: '이미 크레딧으로 바꾼 충전 요청이에요.',
-    });
+    throw new ConflictError({ message: '이미 크레딧으로 바꾼 충전 요청이에요.' });
   }
 
   return applyEntry(
@@ -198,7 +188,6 @@ export async function recordChargeInTransaction(
       chargeRequestId: request.id,
     },
     balance,
-    'amount',
   );
 }
 
@@ -212,8 +201,8 @@ export function recordPayment(input: PaymentCreditInput): Promise<CreditEntryRes
 /**
  * 결제 금액만큼 크레딧을 차감해요. (이미 트랜잭션 안이면 이걸 불러요 — 결제 행을 넣은 직후)
  *
- * - 결제가 없거나 다른 사람 것이면 404 PAYMENT_NOT_FOUND
- * - 이미 결제 원장이 있으면 409 PAYMENT_ALREADY_RECORDED
+ * - 결제가 없거나 다른 사람 것이면 404 NOT_FOUND
+ * - 이미 결제 원장이 있으면 409 CONFLICT
  * - 잔액이 모자라면 409 INSUFFICIENT_CREDIT (extra: balance · total · shortfall)
  */
 export async function recordPaymentInTransaction(
@@ -224,16 +213,13 @@ export async function recordPaymentInTransaction(
   const payment = await lockPayment(connection, input.paymentId);
 
   if (!payment || payment.userId !== input.userId) {
-    throw new NotFoundError({ code: 'PAYMENT_NOT_FOUND', message: '결제를 찾을 수 없어요.' });
+    throw new NotFoundError({ message: '결제를 찾을 수 없어요.' });
   }
 
   const recorded = await findLedgerEntryIdBySource(connection, 'payment', payment.id);
 
   if (recorded !== null) {
-    throw new ConflictError({
-      code: 'PAYMENT_ALREADY_RECORDED',
-      message: '이미 크레딧을 차감한 결제예요.',
-    });
+    throw new ConflictError({ message: '이미 크레딧을 차감한 결제예요.' });
   }
 
   return applyEntry(
@@ -245,7 +231,6 @@ export async function recordPaymentInTransaction(
       paymentId: payment.id,
     },
     balance,
-    'total',
   );
 }
 
@@ -260,10 +245,10 @@ export function recordRefund(input: RefundCreditInput): Promise<CreditEntryResul
  * 환불된 결제 금액을 크레딧으로 돌려줘요. (이미 트랜잭션 안이면 이걸 불러요)
  *
  * 환불 행(payment_refunds)을 넣고 payments.status 를 refunded 로 바꾼 **뒤에** 불러요.
- * - 환불 · 결제가 없거나 다른 사람 것이면 404 PAYMENT_REFUND_NOT_FOUND
- * - 결제가 아직 refunded 가 아니면 409 PAYMENT_NOT_REFUNDED (상태 변경이 먼저예요)
- * - 한 결제에 환불 행이 2개 이상이면 409 PAYMENT_ALREADY_REFUNDED
- * - 이미 환불 원장이 있으면 409 REFUND_ALREADY_RECORDED
+ * - 환불 · 결제가 없거나 다른 사람 것이면 404 NOT_FOUND
+ * - 결제가 아직 refunded 가 아니면 409 CONFLICT (상태 변경이 먼저예요)
+ * - 한 결제에 환불 행이 2개 이상이면 409 CONFLICT
+ * - 이미 환불 원장이 있으면 409 CONFLICT
  */
 export async function recordRefundInTransaction(
   connection: PoolConnection,
@@ -273,35 +258,23 @@ export async function recordRefundInTransaction(
   const refund = await lockPaymentRefund(connection, input.paymentRefundId);
 
   if (!refund || refund.userId !== input.userId) {
-    throw new NotFoundError({
-      code: 'PAYMENT_REFUND_NOT_FOUND',
-      message: '환불을 찾을 수 없어요.',
-    });
+    throw new NotFoundError({ message: '환불을 찾을 수 없어요.' });
   }
 
   if (refund.paymentStatus !== 'refunded') {
-    throw new ConflictError({
-      code: 'PAYMENT_NOT_REFUNDED',
-      message: '환불 처리가 끝난 결제만 크레딧을 돌려줄 수 있어요.',
-    });
+    throw new ConflictError({ message: '환불 처리가 끝난 결제만 크레딧을 돌려줄 수 있어요.' });
   }
 
   const refundCount = await countPaymentRefunds(connection, refund.paymentId);
 
   if (refundCount > 1) {
-    throw new ConflictError({
-      code: 'PAYMENT_ALREADY_REFUNDED',
-      message: '이미 환불한 결제예요.',
-    });
+    throw new ConflictError({ message: '이미 환불한 결제예요.' });
   }
 
   const recorded = await findLedgerEntryIdBySource(connection, 'refund', refund.id);
 
   if (recorded !== null) {
-    throw new ConflictError({
-      code: 'REFUND_ALREADY_RECORDED',
-      message: '이미 크레딧을 돌려준 환불이에요.',
-    });
+    throw new ConflictError({ message: '이미 크레딧을 돌려준 환불이에요.' });
   }
 
   return applyEntry(
@@ -313,7 +286,6 @@ export async function recordRefundInTransaction(
       paymentRefundId: refund.id,
     },
     balance,
-    'amount',
   );
 }
 
@@ -329,8 +301,8 @@ export function recordAdjustment(input: AdjustmentCreditInput): Promise<CreditEn
  *
  * - amount 는 0 이 아닌 정수여야 해요. 아니면 400 VALIDATION_FAILED
  * - reason 은 필수이고 200자까지예요. 아니면 400 VALIDATION_FAILED
- * - 관리자 계정이 없으면 404 ADMIN_NOT_FOUND
- * - 줄이는 조정인데 잔액이 모자라면 409 INSUFFICIENT_CREDIT (extra: balance · amount · shortfall)
+ * - 관리자 계정이 없으면 404 NOT_FOUND
+ * - 줄이는 조정인데 잔액이 모자라면 409 INSUFFICIENT_CREDIT (extra: balance · total · shortfall)
  */
 export async function recordAdjustmentInTransaction(
   connection: PoolConnection,
@@ -364,7 +336,7 @@ export async function recordAdjustmentInTransaction(
   const adminId = await findAdminAccountId(connection, input.adminId);
 
   if (adminId === null) {
-    throw new NotFoundError({ code: 'ADMIN_NOT_FOUND', message: '관리자 계정을 찾을 수 없어요.' });
+    throw new NotFoundError({ message: '관리자 계정을 찾을 수 없어요.' });
   }
 
   const balance = await lockBalance(connection, input.userId);
@@ -379,6 +351,5 @@ export async function recordAdjustmentInTransaction(
       reason,
     },
     balance,
-    'amount',
   );
 }

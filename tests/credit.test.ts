@@ -117,7 +117,7 @@ describe('SRV-44 충전 원장', () => {
     expect(repository.insertCreditLedgerEntry).toHaveBeenCalledWith(connection, expect.anything());
   });
 
-  it('승인 전 · 반려된 충전 요청은 409 CHARGE_NOT_APPROVED 로 막고 아무것도 쓰지 않는다', async () => {
+  it('승인 전 · 반려된 충전 요청은 409 CONFLICT 로 막고 아무것도 쓰지 않는다', async () => {
     repository.lockChargeRequest.mockResolvedValue({
       id: CHARGE_REQUEST_ID,
       userId: USER_ID,
@@ -131,7 +131,7 @@ describe('SRV-44 충전 원장', () => {
         userId: USER_ID,
         chargeRequestId: CHARGE_REQUEST_ID,
       }),
-    ).rejects.toMatchObject({ status: 409, code: 'CHARGE_NOT_APPROVED' });
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
 
     expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
     expect(repository.updateUserCreditBalance).not.toHaveBeenCalled();
@@ -151,10 +151,10 @@ describe('SRV-44 충전 원장', () => {
         userId: USER_ID,
         chargeRequestId: CHARGE_REQUEST_ID,
       }),
-    ).rejects.toMatchObject({ status: 409, code: 'CHARGE_NOT_APPROVED' });
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
   });
 
-  it('이미 크레딧으로 바꾼 충전 요청은 409 CHARGE_ALREADY_RECORDED 로 막는다', async () => {
+  it('이미 크레딧으로 바꾼 충전 요청은 409 CONFLICT 로 막는다', async () => {
     repository.lockChargeRequest.mockResolvedValue({
       id: CHARGE_REQUEST_ID,
       userId: USER_ID,
@@ -169,7 +169,7 @@ describe('SRV-44 충전 원장', () => {
         userId: USER_ID,
         chargeRequestId: CHARGE_REQUEST_ID,
       }),
-    ).rejects.toMatchObject({ status: 409, code: 'CHARGE_ALREADY_RECORDED' });
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
 
     expect(repository.findLedgerEntryIdBySource).toHaveBeenCalledWith(
       connection,
@@ -179,7 +179,7 @@ describe('SRV-44 충전 원장', () => {
     expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
   });
 
-  it('다른 사람의 충전 요청이면 404 CHARGE_REQUEST_NOT_FOUND', async () => {
+  it('다른 사람의 충전 요청이면 404 NOT_FOUND', async () => {
     repository.lockChargeRequest.mockResolvedValue({
       id: CHARGE_REQUEST_ID,
       userId: 999,
@@ -193,10 +193,10 @@ describe('SRV-44 충전 원장', () => {
         userId: USER_ID,
         chargeRequestId: CHARGE_REQUEST_ID,
       }),
-    ).rejects.toMatchObject({ status: 404, code: 'CHARGE_REQUEST_NOT_FOUND' });
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
 
-  it('없는 충전 요청이면 404 CHARGE_REQUEST_NOT_FOUND', async () => {
+  it('없는 충전 요청이면 404 NOT_FOUND', async () => {
     repository.lockChargeRequest.mockResolvedValue(null);
 
     await expect(
@@ -204,10 +204,10 @@ describe('SRV-44 충전 원장', () => {
         userId: USER_ID,
         chargeRequestId: CHARGE_REQUEST_ID,
       }),
-    ).rejects.toMatchObject({ status: 404, code: 'CHARGE_REQUEST_NOT_FOUND' });
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
 
-  it('없는 회원이면 404 USER_NOT_FOUND', async () => {
+  it('없는 회원이면 404 NOT_FOUND', async () => {
     repository.lockUserCredit.mockResolvedValue(null);
 
     await expect(
@@ -215,7 +215,7 @@ describe('SRV-44 충전 원장', () => {
         userId: USER_ID,
         chargeRequestId: CHARGE_REQUEST_ID,
       }),
-    ).rejects.toMatchObject({ status: 404, code: 'USER_NOT_FOUND' });
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
 });
 
@@ -275,15 +275,15 @@ describe('SRV-44 결제 원장', () => {
     expect(result.balanceAfter).toBe(0);
   });
 
-  it('이미 차감한 결제는 409 PAYMENT_ALREADY_RECORDED', async () => {
+  it('이미 차감한 결제는 409 CONFLICT', async () => {
     repository.findLedgerEntryIdBySource.mockResolvedValue(98);
 
     await expect(
       recordPaymentInTransaction(connection, { userId: USER_ID, paymentId: PAYMENT_ID }),
-    ).rejects.toMatchObject({ status: 409, code: 'PAYMENT_ALREADY_RECORDED' });
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
   });
 
-  it('다른 사람의 결제면 404 PAYMENT_NOT_FOUND', async () => {
+  it('다른 사람의 결제면 404 NOT_FOUND', async () => {
     repository.lockPayment.mockResolvedValue({
       id: PAYMENT_ID,
       userId: 999,
@@ -293,15 +293,15 @@ describe('SRV-44 결제 원장', () => {
 
     await expect(
       recordPaymentInTransaction(connection, { userId: USER_ID, paymentId: PAYMENT_ID }),
-    ).rejects.toMatchObject({ status: 404, code: 'PAYMENT_NOT_FOUND' });
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
 
-  it('없는 결제면 404 PAYMENT_NOT_FOUND', async () => {
+  it('없는 결제면 404 NOT_FOUND', async () => {
     repository.lockPayment.mockResolvedValue(null);
 
     await expect(
       recordPaymentInTransaction(connection, { userId: USER_ID, paymentId: PAYMENT_ID }),
-    ).rejects.toMatchObject({ status: 404, code: 'PAYMENT_NOT_FOUND' });
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
 
   it('원장을 넣다가 실패하면 잔액을 바꾸지 않는다 (같은 트랜잭션이라 함께 롤백)', async () => {
@@ -345,7 +345,7 @@ describe('SRV-44 환불 원장', () => {
     });
   });
 
-  it('결제가 아직 refunded 가 아니면 409 PAYMENT_NOT_REFUNDED', async () => {
+  it('결제가 아직 refunded 가 아니면 409 CONFLICT', async () => {
     repository.lockPaymentRefund.mockResolvedValue({
       id: REFUND_ID,
       paymentId: PAYMENT_ID,
@@ -356,28 +356,28 @@ describe('SRV-44 환불 원장', () => {
 
     await expect(
       recordRefundInTransaction(connection, { userId: USER_ID, paymentRefundId: REFUND_ID }),
-    ).rejects.toMatchObject({ status: 409, code: 'PAYMENT_NOT_REFUNDED' });
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
 
     expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
   });
 
-  it('한 결제에 환불 행이 2개 이상이면 409 PAYMENT_ALREADY_REFUNDED', async () => {
+  it('한 결제에 환불 행이 2개 이상이면 409 CONFLICT', async () => {
     repository.countPaymentRefunds.mockResolvedValue(2);
 
     await expect(
       recordRefundInTransaction(connection, { userId: USER_ID, paymentRefundId: REFUND_ID }),
-    ).rejects.toMatchObject({ status: 409, code: 'PAYMENT_ALREADY_REFUNDED' });
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
   });
 
-  it('이미 돌려준 환불은 409 REFUND_ALREADY_RECORDED', async () => {
+  it('이미 돌려준 환불은 409 CONFLICT', async () => {
     repository.findLedgerEntryIdBySource.mockResolvedValue(97);
 
     await expect(
       recordRefundInTransaction(connection, { userId: USER_ID, paymentRefundId: REFUND_ID }),
-    ).rejects.toMatchObject({ status: 409, code: 'REFUND_ALREADY_RECORDED' });
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
   });
 
-  it('다른 사람의 환불이면 404 PAYMENT_REFUND_NOT_FOUND', async () => {
+  it('다른 사람의 환불이면 404 NOT_FOUND', async () => {
     repository.lockPaymentRefund.mockResolvedValue({
       id: REFUND_ID,
       paymentId: PAYMENT_ID,
@@ -388,7 +388,7 @@ describe('SRV-44 환불 원장', () => {
 
     await expect(
       recordRefundInTransaction(connection, { userId: USER_ID, paymentRefundId: REFUND_ID }),
-    ).rejects.toMatchObject({ status: 404, code: 'PAYMENT_REFUND_NOT_FOUND' });
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
 });
 
@@ -438,7 +438,7 @@ describe('SRV-44 관리자 잔액 조정', () => {
     ).rejects.toMatchObject({
       status: 409,
       code: 'INSUFFICIENT_CREDIT',
-      extra: { balance: 5000, amount: 8000, shortfall: 3000 },
+      extra: { balance: 5000, total: 8000, shortfall: 3000 },
     });
 
     expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
@@ -486,7 +486,7 @@ describe('SRV-44 관리자 잔액 조정', () => {
     await expect(longReason).rejects.toHaveProperty('fields.reason');
   });
 
-  it('없는 관리자 계정이면 404 ADMIN_NOT_FOUND', async () => {
+  it('없는 관리자 계정이면 404 NOT_FOUND', async () => {
     repository.findAdminAccountId.mockResolvedValue(null);
 
     await expect(
@@ -496,7 +496,7 @@ describe('SRV-44 관리자 잔액 조정', () => {
         amount: 1000,
         reason: '조정',
       }),
-    ).rejects.toMatchObject({ status: 404, code: 'ADMIN_NOT_FOUND' });
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
 
     expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
   });
