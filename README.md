@@ -85,6 +85,10 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - 하루 동안 캐시돼요. 사진을 바꿀 때는 같은 이름에 덮어쓰지 말고 **새 이름으로 저장**하고 DB의 경로를 바꿔요.
 - 사진을 받아서 저장하는 API(부스 · 메뉴 사진 올리기)는 각 기능 티켓에서 만들어요. 저장할 때 `UPLOAD_DIR` 아래에 두면 바로 이 주소로 보여요.
 
+### 메뉴판 기기 인증
+
+메뉴판 기기 토큰은 `Authorization: Bearer <token>` 으로 보내요. SRV-07의 `boardDeviceAuth` 미들웨어는 토큰 원문을 저장하지 않고 SHA-256 해시로 `board_devices` 를 조회해요. 새 기기가 연결돼 이전 연결이 폐기되면 예전 토큰은 `401 BOARD_REPLACED` 를 받아요. 유효한 요청의 `last_seen_at` 은 최대 60초에 한 번만 갱신해요.
+
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
 ## 폴더 구조
@@ -103,7 +107,7 @@ src/
   services/         # 비즈니스 로직 (예: credit.service.ts)
   repositories/     # DB 읽기/쓰기 · SQL은 여기에만 (app-version.repository.ts)
   models/           # 데이터 타입 · zod 스키마
-  middlewares/      # 공통 미들웨어 (not-found.ts, error-handler.ts, uploads.ts)
+  middlewares/      # 공통 미들웨어 (not-found.ts, error-handler.ts, uploads.ts, board-device-auth.ts)
   utils/            # 작은 도움 코드 (http-error.ts)
 tests/              # 테스트 (*.test.ts, supertest로 createApp() 호출) · tests/db/ 는 실제 DB 테스트
 migrations/         # 테이블을 만들고 바꾸는 SQL (001_create_app_versions.sql …)
@@ -115,6 +119,8 @@ uploads/            # 올린 이미지 (UPLOAD_DIR 기본값, git에 안 올라�
 요청 하나가 지나가는 길: `routes/app-version.routes.ts`(입력 스키마를 `validateRequest` 에 연결) → `middlewares/validate-request.ts`(body · query · params 검사) → `controllers/app-version.controller.ts`(검증된 `res.locals.validated` 사용) → `services/app-version.service.ts`(규칙: 없으면 404, 같은 버전이면 409) → `repositories/app-version.repository.ts`(SQL)
 
 새 API에서 입력을 검사할 때는 라우트에 `validateRequest({ body, query, params })` 를 연결하고, 컨트롤러에서는 `res.locals.validated` 값만 사용해요. 실패한 값은 SRV-03 공통 에러 핸들러로 전달되며 `fields` 키는 `amount` 처럼 필드 이름만 사용해요. 특정 필드가 아닌 본문 전체 오류는 `_root` 키에 담아요.
+
+앱 로그인이 필요한 API는 라우트에 `requireAppAuth` 를 먼저 연결해요. `Authorization: Bearer <accessToken>` 을 확인해서, 없거나 위조면 401 `UNAUTHORIZED`, 만료면 401 `TOKEN_EXPIRED`, 탈퇴한 회원이면 401 `UNAUTHORIZED` 로 응답해요. 통과하면 컨트롤러에서 `res.locals.auth.userId` · `res.locals.auth.user` 를 써요. 서버를 켜려면 `.env` 에 `JWT_ACCESS_SECRET`(32자 이상)이 있어야 해요.
 
 ```ts
 import { getPool } from '../db/pool.js';
@@ -182,3 +188,5 @@ const paymentId = await withTransaction(async (connection) => {
 - `main`에 직접 push 하지 않아요. PR → 리뷰 → **Squash merge**
 - CI(format · lint · typecheck · test · build)가 통과해야 머지해요.
 - 커밋 메시지는 Conventional Commits: `feat: 부스 목록 API 추가`, `fix: …`, `chore: …`
+
+백오피스(관리자 웹) API는 `requireAdminSession` 을 먼저 연결해요. 쿠키 `sid` 로 Redis 세션을 찾고, 관리자 계정이 삭제 · 사용 중지됐으면 세션과 쿠키를 지워요. 쿠키가 없거나 세션이 만료 · 계정이 막혔으면 401 `UNAUTHORIZED` 예요. POST · PUT · PATCH · DELETE 는 Origin(없으면 Referer)이 `ADMIN_WEB_ORIGINS` 의 백오피스 주소인지, `X-CSRF-Token` 헤더가 세션의 csrfToken 과 같은지까지 확인하고, 아니면 403 `FORBIDDEN` 이에요. 통과하면 컨트롤러에서 `res.locals.admin.account` · `res.locals.admin.session` 을 써요. 로그인(`POST /admin/auth/google`)처럼 세션이 아직 없는 API는 Origin 만 확인하는 `requireAdminOrigin` 을 붙여요. 서버를 켜려면 `.env` 에 `ADMIN_WEB_ORIGINS`(쉼표 구분, 예: `http://localhost:5173`)가 있어야 해요. 브라우저의 preflight(OPTIONS) 요청에는 쿠키가 없으니, CORS 미들웨어가 `requireAdminSession` 보다 먼저 응답을 끝내야 해요.
