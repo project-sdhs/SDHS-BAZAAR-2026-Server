@@ -2,7 +2,7 @@
 
 서울디지텍고등학교 2026 디지텍 바자회 · 크레딧 결제 시스템 API 서버 (Node.js + TypeScript + Express)
 
-> 지금은 **헬스 체크(`GET /health`)** 와 MySQL 사용 예시인 **앱 버전 API(`/app-versions`)** 가 있어요.
+> 헬스 체크(`GET /health`), 공개 부스 목록(`/booths`)과 MySQL 사용 예시인 앱 버전 API(`/app-versions`)가 있어요.
 > DB는 **MySQL 8**이고, ORM 없이 [`mysql2`](https://sidorares.github.io/node-mysql2/docs) 로 SQL을 직접 써요. 테이블은 `migrations/` 의 SQL 파일로 만들어요. Docker · 배포 설정은 아직 없어요.
 
 **API 명세:** [디지텍 바자회 API 명세](https://claude.ai/artifact/Qk2heDHJUYqTrHR9WLBoYR) — 새 API는 이 문서를 기준으로 만들어요.
@@ -63,19 +63,23 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ## API
 
-| 요청                       | 응답                                                                                          |
-| -------------------------- | --------------------------------------------------------------------------------------------- |
-| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`  |
-| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                   |
-| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                             |
-| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                  |
-| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409` |
-| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                |
-| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                   |
-| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                             |
-| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`             |
+| 요청                       | 응답                                                                                                       |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`               |
+| `GET /booths`              | 공개 부스 목록 `{ "items": [...] }` · `grade`, `type`, `status`, `sort`, `q` 필터 지원 · 앱 비공개면 `503` |
+| `GET /booths/featured`     | 공개 설정된 특별 부스 목록 `{ "items": [...] }` · 앱 비공개면 `503`                                        |
+| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                |
+| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                                          |
+| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                               |
+| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`              |
+| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                             |
+| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                |
+| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                          |
+| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                          |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
+
+부스 목록의 `grade`는 1~3, `type`은 `normal` 또는 `special`, `status`는 `preparing`·`open`·`closed`, `sort`는 기본 `grade` 또는 `popular`, `q`는 부스·분류·반·판매 중 메뉴 이름 검색어예요. 인기순은 오늘(한국 날짜) 완료된 결제 건수가 많은 순으로 정렬해요. 숨김·삭제된 부스는 두 목록에서 제외해요.
 
 ### 이미지 정적 서빙
 

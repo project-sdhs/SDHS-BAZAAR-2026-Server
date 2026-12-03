@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { appVersionRouter } from './app-version.routes.js';
+import { boothRouter } from './booth.routes.js';
 import { healthRouter } from './health.routes.js';
 import { publicSettingsRouter } from './public-settings.routes.js';
 
@@ -9,4 +10,5 @@ export const router = Router();
 
 router.use('/health', healthRouter);
 router.use('/app-versions', appVersionRouter);
+router.use('/booths', boothRouter);
 router.use('/settings', publicSettingsRouter);
