@@ -1,4 +1,5 @@
 import type { RowDataPacket } from 'mysql2';
+import type { PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
 import type { PushToken, PushTokenPlatform } from '../models/push-token.model.js';
@@ -55,4 +56,22 @@ export async function findById(id: number): Promise<PushToken | null> {
   );
 
   return rows.length > 0 ? toPushToken(rows[0]) : null;
+}
+
+/**
+ * 회원의 기기 등록을 모두 지워요(소프트 삭제). (SRV-19 계정 삭제)
+ * 탈퇴한 계정으로 주문 알림이 가지 않게 해요.
+ *
+ * connection 을 넘기면 그 트랜잭션에서 실행해요.
+ */
+export async function deleteByUserId(userId: number, connection?: PoolConnection): Promise<void> {
+  const executor = connection ?? getPool();
+
+  await executor.execute(
+    `UPDATE push_tokens
+     SET deleted_at = CURRENT_TIMESTAMP(3)
+     WHERE user_id = ?
+       AND deleted_at IS NULL`,
+    [userId],
+  );
 }
