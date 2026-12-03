@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2';
 
 import { getPool } from '../../src/db/pool.js';
+import { findTeacherClasses } from '../../src/repositories/class-teacher.repository.js';
 
 interface ClassTeacherRow extends RowDataPacket {
   id: number;
@@ -103,6 +104,50 @@ describe('Class Teacher DB 테스트', () => {
       }
 
       if (classId !== null) {
+        await pool.execute('DELETE FROM classes WHERE id = ?', [classId]);
+      }
+    }
+  });
+
+  it('선생님의 담당 반을 반 정보 · 담임 여부와 함께 조회한다', async () => {
+    const pool = getPool();
+    const unique = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const classIds: number[] = [];
+    let memberId: number | null = null;
+
+    try {
+      // 반 2개: 2학년 91반(담임) · 2학년 92반(담임 아님), 93반은 삭제된 담당이라 빠져야 해요.
+      for (const classNo of [91, 92, 93]) {
+        const [result] = await pool.execute<ResultSetHeader>(
+          `INSERT INTO classes (grade, class_no) VALUES (?, ?)`,
+          [2, classNo],
+        );
+        classIds.push(result.insertId);
+      }
+      const [homeroomClassId, otherClassId, deletedClassId] = classIds;
+
+      const [member] = await pool.execute<ResultSetHeader>(
+        `INSERT INTO school_members (email, name, member_type, source) VALUES (?, ?, ?, ?)`,
+        [`teacher-classes-${unique}@example.test`, '담당 반 테스트 선생님', 'teacher', 'manual'],
+      );
+      memberId = member.insertId;
+
+      await pool.execute(
+        `INSERT INTO class_teachers (class_id, school_member_id, is_homeroom, deleted_at)
+         VALUES (?, ?, ?, NULL), (?, ?, ?, NULL), (?, ?, ?, CURRENT_TIMESTAMP(3))`,
+        [homeroomClassId, memberId, 1, otherClassId, memberId, 0, deletedClassId, memberId, 1],
+      );
+
+      expect(await findTeacherClasses(memberId)).toEqual([
+        { classId: homeroomClassId, grade: 2, classNo: 91, homeroom: true },
+        { classId: otherClassId, grade: 2, classNo: 92, homeroom: false },
+      ]);
+    } finally {
+      if (memberId !== null) {
+        await pool.execute('DELETE FROM class_teachers WHERE school_member_id = ?', [memberId]);
+        await pool.execute('DELETE FROM school_members WHERE id = ?', [memberId]);
+      }
+      for (const classId of classIds) {
         await pool.execute('DELETE FROM classes WHERE id = ?', [classId]);
       }
     }
