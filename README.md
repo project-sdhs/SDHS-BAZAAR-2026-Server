@@ -68,6 +68,7 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`               |
 | `GET /booths`              | 공개 부스 목록 `{ "items": [...] }` · `grade`, `type`, `status`, `sort`, `q` 필터 지원 · 앱 비공개면 `503` |
 | `GET /booths/featured`     | 공개 설정된 특별 부스 목록 `{ "items": [...] }` · 앱 비공개면 `503`                                        |
+| `GET /booths/popular`      | 오늘 완료된 결제 기준 인기 부스 상위 10개 · 기준 시각 포함 · 60초 캐시 · 앱 비공개면 `503`                 |
 | `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                |
 | `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                                          |
 | `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                               |
@@ -79,7 +80,7 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
 
-부스 목록의 `grade`는 1~3, `type`은 `normal` 또는 `special`, `status`는 `preparing`·`open`·`closed`, `sort`는 기본 `grade` 또는 `popular`, `q`는 부스·분류·반·판매 중 메뉴 이름 검색어예요. 인기순은 오늘(한국 날짜) 완료된 결제 건수가 많은 순으로 정렬해요. 숨김·삭제된 부스는 두 목록에서 제외해요.
+부스 목록의 `grade`는 1~3, `type`은 `normal` 또는 `special`, `status`는 `preparing`·`open`·`closed`, `sort`는 기본 `grade` 또는 `popular`, `q`는 부스·분류·반·판매 중 메뉴 이름 검색어예요. 인기순 목록은 오늘(한국 날짜) 완료된 결제 건수가 있는 부스를 결제 건수 내림차순으로 최대 10개 보여 주며, 60초 동안 캐시해요. 숨김·삭제된 부스는 목록에서 제외해요.
 
 ### 이미지 정적 서빙
 

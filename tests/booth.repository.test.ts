@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { findAll, findFeatured } from '../src/repositories/booth.repository.js';
+import { findAll, findFeatured, findPopularToday } from '../src/repositories/booth.repository.js';
 
 const database = vi.hoisted(() => ({
   execute: vi.fn(
@@ -108,5 +108,45 @@ describe('부스 저장소', () => {
     expect(sql).toContain('b.featured_order IS NOT NULL');
     expect(sql).toContain('ORDER BY b.featured_order, b.id');
     expect(params).toBeUndefined();
+  });
+
+  it('오늘 완료된 결제 건수 기준 상위 10개 부스만 조회한다', async () => {
+    database.execute.mockResolvedValue([
+      [
+        {
+          booth_id: 23,
+          name: '타코야끼',
+          location_label: '신관 2층 복도',
+          min_price: '200',
+          payment_count: '97',
+          manual_status: 'open',
+          image_url: '/files/booths/23/cover.webp',
+        },
+      ],
+      [],
+    ]);
+
+    const popular = await findPopularToday('2026-11-29');
+
+    expect(popular).toEqual([
+      {
+        boothId: 23,
+        name: '타코야끼',
+        locationLabel: '신관 2층 복도',
+        minPrice: 200,
+        paymentCount: 97,
+        status: 'open',
+        imageUrl: '/files/booths/23/cover.webp',
+      },
+    ]);
+
+    const [sql, params] = database.execute.mock.calls[0];
+    expect(sql).toContain('business_date = ?');
+    expect(sql).toContain("status = 'completed'");
+    expect(sql).toContain('deleted_at IS NULL');
+    expect(sql).toContain('b.hidden = FALSE');
+    expect(sql).toContain('ORDER BY popularity.payment_count DESC, b.id');
+    expect(sql).toContain('LIMIT 10');
+    expect(params).toEqual(['2026-11-29']);
   });
 });

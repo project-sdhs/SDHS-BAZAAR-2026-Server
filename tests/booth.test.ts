@@ -2,11 +2,17 @@ import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.js';
-import type { BoothSummary } from '../src/models/booth.model.js';
+import type { BoothSummary, PopularBooth } from '../src/models/booth.model.js';
 
 const fakeRepository = vi.hoisted(() => ({
   findAll: vi.fn<() => Promise<BoothSummary[]>>(() => Promise.resolve([])),
   findFeatured: vi.fn<() => Promise<BoothSummary[]>>(() => Promise.resolve([])),
+  findPopularToday: vi.fn<() => Promise<PopularBooth[]>>(() => Promise.resolve([])),
+}));
+
+const fakeCache = vi.hoisted(() => ({
+  getCache: vi.fn(),
+  setCache: vi.fn(),
 }));
 
 const fakeSettings = vi.hoisted(() => ({
@@ -14,6 +20,7 @@ const fakeSettings = vi.hoisted(() => ({
 }));
 
 vi.mock('../src/repositories/booth.repository.js', () => fakeRepository);
+vi.mock('../src/db/cache.js', () => fakeCache);
 vi.mock('../src/services/public-settings.service.js', () => fakeSettings);
 
 const app = createApp();
@@ -45,6 +52,9 @@ describe('부스 API', () => {
   beforeEach(() => {
     fakeRepository.findAll.mockReset().mockResolvedValue([]);
     fakeRepository.findFeatured.mockReset().mockResolvedValue([]);
+    fakeRepository.findPopularToday.mockReset().mockResolvedValue([]);
+    fakeCache.getCache.mockReset().mockResolvedValue(null);
+    fakeCache.setCache.mockReset().mockResolvedValue(undefined);
     fakeSettings.getPublicSettings.mockReset().mockResolvedValue({ appOpen: true });
   });
 
@@ -101,5 +111,38 @@ describe('부스 API', () => {
     const closed = await request(app).get('/booths');
     expect(closed.status).toBe(503);
     expect(closed.body).toMatchObject({ code: 'APP_NOT_OPEN' });
+  });
+
+  it('인기 부스 목록은 기준 시각과 순위를 포함한다', async () => {
+    fakeRepository.findPopularToday.mockResolvedValue([
+      {
+        boothId: 23,
+        name: '타코야끼',
+        locationLabel: '신관 2층 복도',
+        minPrice: 200,
+        paymentCount: 97,
+        status: 'open',
+        imageUrl: '/files/booths/23/cover.webp',
+      },
+    ]);
+
+    const response = await request(app).get('/booths/popular');
+
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      baseTime: expect.any(String) as string,
+      items: [
+        {
+          rank: 1,
+          boothId: 23,
+          paymentCount: 97,
+        },
+      ],
+    });
+    expect(fakeCache.setCache).toHaveBeenCalledWith(
+      expect.stringMatching(/^booths:popular:\d{4}-\d{2}-\d{2}$/),
+      expect.objectContaining({ items: [expect.objectContaining({ rank: 1 })] }),
+      60,
+    );
   });
 });

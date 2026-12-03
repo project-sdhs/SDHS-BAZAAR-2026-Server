@@ -37,3 +37,18 @@ export interface BoothSummary {
   menuCount: number;
   imageUrl: string | null;
 }
+
+export interface PopularBooth {
+  boothId: number;
+  name: string;
+  locationLabel: string | null;
+  minPrice: number | null;
+  paymentCount: number;
+  status: 'preparing' | 'open' | 'closed';
+  imageUrl: string | null;
+}
+
+export interface PopularBoothsResponse {
+  baseTime: string;
+  items: Array<PopularBooth & { rank: number }>;
+}

@@ -1,7 +1,7 @@
 import type { RowDataPacket } from 'mysql2';
 
 import { getPool } from '../db/pool.js';
-import type { BoothListQuery, BoothSummary } from '../models/booth.model.js';
+import type { BoothListQuery, BoothSummary, PopularBooth } from '../models/booth.model.js';
 import { getSeoulDate } from '../services/bazaar-operation.service.js';
 
 interface BoothRow extends RowDataPacket {
@@ -24,6 +24,16 @@ interface BoothRow extends RowDataPacket {
   close_time: string;
   min_price: number | string | null;
   menu_count: number;
+  image_url: string | null;
+}
+
+interface PopularBoothRow extends RowDataPacket {
+  booth_id: number;
+  name: string;
+  location_label: string | null;
+  min_price: number | string | null;
+  payment_count: number | string;
+  manual_status: PopularBooth['status'];
   image_url: string | null;
 }
 
@@ -203,4 +213,51 @@ export async function findFeatured(): Promise<BoothSummary[]> {
   );
 
   return mapRows(rows);
+}
+
+export async function findPopularToday(businessDate: string): Promise<PopularBooth[]> {
+  const [rows] = await getPool().execute<PopularBoothRow[]>(
+    `SELECT
+       b.id AS booth_id,
+       b.name,
+       COALESCE(CONCAT(f.label, ' ', z.name), f.label, bd.name) AS location_label,
+       b.min_price,
+       popularity.payment_count,
+       b.manual_status,
+       b.image_url
+     FROM booths b
+     INNER JOIN (
+       SELECT booth_id, COUNT(*) AS payment_count
+       FROM payments
+       WHERE business_date = ?
+         AND status = 'completed'
+         AND deleted_at IS NULL
+       GROUP BY booth_id
+     ) popularity ON popularity.booth_id = b.id
+     LEFT JOIN (
+       SELECT booth_id, MAX(id) AS location_id
+       FROM booth_locations
+       WHERE deleted_at IS NULL
+       GROUP BY booth_id
+     ) latest_location ON latest_location.booth_id = b.id
+     LEFT JOIN booth_locations bl ON bl.id = latest_location.location_id
+     LEFT JOIN floors f ON f.id = bl.floor_id AND f.deleted_at IS NULL
+     LEFT JOIN buildings bd ON bd.id = f.building_id AND bd.deleted_at IS NULL
+     LEFT JOIN zones z ON z.id = bl.zone_id AND z.deleted_at IS NULL
+     WHERE b.deleted_at IS NULL
+       AND b.hidden = FALSE
+     ORDER BY popularity.payment_count DESC, b.id
+     LIMIT 10`,
+    [businessDate],
+  );
+
+  return rows.map((row) => ({
+    boothId: row.booth_id,
+    name: row.name,
+    locationLabel: row.location_label,
+    minPrice: row.min_price === null ? null : Number(row.min_price),
+    paymentCount: Number(row.payment_count),
+    status: row.manual_status,
+    imageUrl: row.image_url,
+  }));
 }
