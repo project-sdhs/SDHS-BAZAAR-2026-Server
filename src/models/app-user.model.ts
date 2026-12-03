@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 import type { AccountType, AppRole, BoothRole } from './app-scope.model.js';
 import type { AuthProvider } from './user.model.js';
 
@@ -53,4 +55,38 @@ export interface AppUser {
   verifiedAt: string | null;
   /** 운영할 수 있는 부스와 그 부스에서의 역할 (부스당 하나) */
   operatingBooths: AppOperatingBooth[];
+}
+
+/**
+ * SRV-19: 내 정보 · 계정 삭제
+ *
+ * DELETE /users/me 는 본문 없이 보내도 돼요. 앱이 탈퇴 사유를 함께 보내면 관리 기록에 남겨요.
+ * (사유는 200자까지이고, 넘으면 400 VALIDATION_FAILED 예요)
+ */
+const bodyError = { error: '요청 본문은 JSON 객체로 보내 주세요.' };
+
+/** DELETE /users/me 본문 (선택) — 없거나 null 이면 { } 로 봐요. */
+export const deleteMeBody = z.preprocess(
+  (value) => value ?? {},
+  z.object(
+    {
+      /** 탈퇴 사유 (선택). 관리 기록(audit_logs.reason)에 200자까지 남겨요. */
+      reason: z
+        .string({ error: 'reason 은 문자열로 보내 주세요.' })
+        .trim()
+        .max(200, 'reason 은 200자까지 보낼 수 있어요.')
+        .optional(),
+    },
+    bodyError,
+  ),
+);
+
+export type DeleteMeInput = z.infer<typeof deleteMeBody>;
+
+/** DELETE /users/me 응답 (API 명세 `{ deletedAt, forfeitedCredit }`) */
+export interface DeleteMeResult {
+  /** 탈퇴 처리된 시각 (ISO 8601) */
+  deletedAt: string;
+  /** 계정과 함께 소멸된 남은 크레딧 (탈퇴 전 users.credit_balance) */
+  forfeitedCredit: number;
 }

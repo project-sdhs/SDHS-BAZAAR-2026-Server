@@ -1,4 +1,5 @@
 import type { RowDataPacket } from 'mysql2';
+import type { PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
 import type { AdminAccount, AdminRole } from '../models/admin-account.model.js';
@@ -72,6 +73,34 @@ export async function findByEmail(email: string): Promise<AdminAccount | null> {
        AND deleted_at IS NULL
      LIMIT 1`,
     [email.toLowerCase()],
+  );
+
+  return rows.length > 0 ? toAdminAccount(rows[0]) : null;
+}
+
+/**
+ * 이 앱 회원과 연결된, 사용 중인 백오피스 계정. (SRV-19 계정 삭제 확인)
+ *
+ * 반장 · 선생님의 웹 계정은 앱 회원(users)과 연결돼 있어요. (DB-07)
+ * 앱 계정을 지우면 웹 로그인이 가리킬 회원이 없어지므로, 정리 전에는 탈퇴하지 못하게 해요.
+ *
+ * connection 을 넘기면 그 트랜잭션에서 실행해요.
+ */
+export async function findActiveByUserId(
+  userId: number,
+  connection?: PoolConnection,
+): Promise<AdminAccount | null> {
+  const executor = connection ?? getPool();
+
+  const [rows] = await executor.execute<AdminAccountRow[]>(
+    `SELECT *
+     FROM admin_accounts
+     WHERE user_id = ?
+       AND disabled_at IS NULL
+       AND deleted_at IS NULL
+     ORDER BY id
+     LIMIT 1`,
+    [userId],
   );
 
   return rows.length > 0 ? toAdminAccount(rows[0]) : null;
