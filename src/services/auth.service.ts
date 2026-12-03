@@ -11,20 +11,20 @@ import {
 import { isSchoolEmail } from '../config/social.js';
 import { withTransaction } from '../db/transaction.js';
 import type {
-  AuthUser,
   IssuedTokens,
   RefreshResult,
   SocialIdentity,
   SocialLoginInput,
   SocialLoginResult,
 } from '../models/auth.model.js';
+import { TOKEN_TYPE } from '../models/auth.model.js';
 import type { RefreshTokenPlatform } from '../models/refresh-token.model.js';
 import type { SchoolMember } from '../models/school-member.model.js';
-import type { User } from '../models/user.model.js';
 import * as refreshTokenRepository from '../repositories/refresh-token.repository.js';
 import * as schoolMemberRepository from '../repositories/school-member.repository.js';
 import * as userRepository from '../repositories/user.repository.js';
-import { ForbiddenError, InternalServerError, UnauthorizedError } from '../utils/http-error.js';
+import { InternalServerError, UnauthorizedError } from '../utils/http-error.js';
+import { buildAppUser } from './app-user.service.js';
 import { verifySocialToken } from './social-token.service.js';
 
 /**
@@ -60,15 +60,7 @@ async function signAccessToken(userId: number): Promise<string> {
     .sign(getAccessTokenSecret());
 }
 
-/** 로그인 응답에 넣을 회원 정보만 골라요. */
-function toAuthUser(user: User): AuthUser {
-  return {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    schoolMemberId: user.schoolMemberId,
-  };
-}
+/** 로그인 응답에 넣을 회원 정보는 app-user 서비스가 GET /users/me 와 같은 모양으로 만들어요. */
 
 interface IssuedSession extends IssuedTokens {
   refreshTokenId: number;
@@ -94,8 +86,10 @@ async function issueSession(
 
   return {
     accessToken: await signAccessToken(userId),
+    accessTokenExpiresIn: ACCESS_TOKEN_TTL_SECONDS,
     refreshToken,
-    expiresIn: ACCESS_TOKEN_TTL_SECONDS,
+    refreshTokenExpiresIn: REFRESH_TOKEN_TTL_SECONDS,
+    tokenType: TOKEN_TYPE,
     refreshTokenId,
   };
 }
@@ -114,13 +108,14 @@ async function findSchoolMember(identity: SocialIdentity): Promise<SchoolMember 
 
 /**
  * 소셜 로그인. 처음 보는 계정이면 회원을 만들고, 이미 있으면 마지막 로그인 시각만 남겨요.
- * 탈퇴한 계정은 새로 만들지 않고 403 으로 막아요. (같은 소셜 계정으로 다시 가입해 탈퇴를 피하지 못하게)
+ * 탈퇴한 계정은 새로 만들지 않고 401 로 막아요. (같은 소셜 계정으로 다시 가입해 탈퇴를 피하지 못하게)
+ * 응답의 user 는 GET /users/me 와 같은 모양이라, 앱이 로그인 직후 따로 /users/me 를 부르지 않아도 돼요.
  */
 export async function socialLogin(input: SocialLoginInput): Promise<SocialLoginResult> {
   const identity = await verifySocialToken(input.provider, input.token);
   const schoolMember = await findSchoolMember(identity);
 
-  return withTransaction(async (connection) => {
+  const session = await withTransaction(async (connection) => {
     const existing = await userRepository.findByAuthIncludingDeleted(
       identity.provider,
       identity.subject,
@@ -128,10 +123,13 @@ export async function socialLogin(input: SocialLoginInput): Promise<SocialLoginR
     );
 
     if (existing !== null && existing.deletedAt !== null) {
-      throw new ForbiddenError({
+      // API 명세상 /auth/social 이 돌려줄 수 있는 것은 401 UNAUTHORIZED 예요. (403 아님)
+      throw new UnauthorizedError({
         message: '탈퇴한 계정이에요. 같은 계정으로는 다시 로그인할 수 없어요.',
       });
     }
+
+    const isNewUser = existing === null;
 
     let userId: number;
     if (existing === null) {
@@ -160,14 +158,22 @@ export async function socialLogin(input: SocialLoginInput): Promise<SocialLoginR
       throw new InternalServerError();
     }
 
-    const session = await issueSession(userId, input.platform ?? null, connection);
-    return {
-      accessToken: session.accessToken,
-      refreshToken: session.refreshToken,
-      expiresIn: session.expiresIn,
-      user: toAuthUser(user),
-    };
+    const issued = await issueSession(userId, input.platform ?? null, connection);
+    return { user, issued, isNewUser };
   });
+
+  // 회원 정보는 트랜잭션이 끝난 뒤에 읽어요. (방금 만든 회원도 커밋된 뒤에 보여요)
+  const user = await buildAppUser(session.user);
+
+  return {
+    accessToken: session.issued.accessToken,
+    accessTokenExpiresIn: session.issued.accessTokenExpiresIn,
+    refreshToken: session.issued.refreshToken,
+    refreshTokenExpiresIn: session.issued.refreshTokenExpiresIn,
+    tokenType: session.issued.tokenType,
+    isNewUser: session.isNewUser,
+    user,
+  };
 }
 
 /**
@@ -215,10 +221,13 @@ export async function refresh(input: { refreshToken: string }): Promise<RefreshR
       replacedById: session.refreshTokenId,
     });
 
+    // 내부 값(refreshTokenId)은 빼고 API 명세의 토큰 묶음만 돌려줘요.
     return {
       accessToken: session.accessToken,
+      accessTokenExpiresIn: session.accessTokenExpiresIn,
       refreshToken: session.refreshToken,
-      expiresIn: session.expiresIn,
+      refreshTokenExpiresIn: session.refreshTokenExpiresIn,
+      tokenType: session.tokenType,
     };
   });
 }

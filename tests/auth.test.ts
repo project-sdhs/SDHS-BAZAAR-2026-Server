@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.js';
 import { ACCESS_TOKEN_TTL_SECONDS, REFRESH_TOKEN_TTL_SECONDS } from '../src/config/auth.js';
+import type { AppUser } from '../src/models/app-user.model.js';
 import type { RefreshResult, SocialIdentity, SocialLoginResult } from '../src/models/auth.model.js';
 import type { RefreshToken } from '../src/models/refresh-token.model.js';
 import type { User } from '../src/models/user.model.js';
@@ -29,6 +30,7 @@ const fakeTokens = vi.hoisted(() => ({
   revokeActiveByUserId: vi.fn(),
 }));
 const fakeMembers = vi.hoisted(() => ({ findByEmail: vi.fn() }));
+const fakeAppUser = vi.hoisted(() => ({ buildAppUser: vi.fn() }));
 const fakeRateLimit = vi.hoisted(() => ({ checkRateLimit: vi.fn() }));
 const fakeTransaction = vi.hoisted(() => ({ withTransaction: vi.fn() }));
 
@@ -36,6 +38,7 @@ vi.mock('../src/services/social-token.service.js', () => fakeVerifier);
 vi.mock('../src/repositories/user.repository.js', () => fakeUsers);
 vi.mock('../src/repositories/refresh-token.repository.js', () => fakeTokens);
 vi.mock('../src/repositories/school-member.repository.js', () => fakeMembers);
+vi.mock('../src/services/app-user.service.js', () => fakeAppUser);
 vi.mock('../src/db/rate-limit.js', () => fakeRateLimit);
 vi.mock('../src/db/transaction.js', () => fakeTransaction);
 
@@ -80,6 +83,28 @@ function identity(overrides: Partial<SocialIdentity> = {}): SocialIdentity {
     name: '홍길동',
     emailVerified: true,
     googleHostedDomain: 'sdh.hs.kr',
+    ...overrides,
+  };
+}
+
+/** 로그인 응답에 넣을 회원 정보 (GET /users/me 와 같은 모양) */
+function appUser(overrides: Partial<AppUser> = {}): AppUser {
+  return {
+    id: 42,
+    name: '홍길동',
+    email: 'gildong@sdh.hs.kr',
+    provider: 'google',
+    accountType: 'student',
+    schoolAccount: true,
+    studentNo: '2205',
+    depositCode: null,
+    class: { id: 8, grade: 2, classNo: 3, name: '2학년 3반' },
+    role: 'class_leader',
+    teacherClasses: [],
+    assigned: true,
+    verified: true,
+    verifiedAt: '2026-12-03T09:00:00.000Z',
+    operatingBooths: [{ boothId: 23, name: '2-3 타코야끼', role: 'class_leader' }],
     ...overrides,
   };
 }
@@ -134,6 +159,7 @@ beforeEach(() => {
     deletedAt: null,
   });
   fakeTokens.insert.mockResolvedValue(901);
+  fakeAppUser.buildAppUser.mockResolvedValue(appUser());
   fakeRateLimit.checkRateLimit.mockResolvedValue({
     allowed: true,
     count: 1,
@@ -153,10 +179,16 @@ describe('POST /auth/social', () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({
-      user: { id: 42, name: '홍길동', email: 'gildong@sdh.hs.kr', schoolMemberId: 7 },
-      expiresIn: ACCESS_TOKEN_TTL_SECONDS,
+      user: appUser(),
+      accessTokenExpiresIn: ACCESS_TOKEN_TTL_SECONDS,
+      refreshTokenExpiresIn: REFRESH_TOKEN_TTL_SECONDS,
+      tokenType: 'Bearer',
+      isNewUser: true,
     });
     expect(res.headers['x-request-id']).toEqual(expect.any(String));
+
+    // 응답의 user 는 GET /users/me 와 같은 모양이라, 저장된 회원으로 만들어요.
+    expect(fakeAppUser.buildAppUser).toHaveBeenCalledWith(expect.objectContaining({ id: 42 }));
 
     // 학교 계정 이메일은 명부에서 같은 이메일을 찾아 연결해요.
     expect(fakeMembers.findByEmail).toHaveBeenCalledWith('gildong@sdh.hs.kr');
@@ -205,6 +237,7 @@ describe('POST /auth/social', () => {
     expect(fakeUsers.updateLastLogin).toHaveBeenCalledWith(42, {});
     expect(fakeUsers.linkSchoolMember).not.toHaveBeenCalled();
     expect(fakeTokens.insert).toHaveBeenCalledOnce();
+    expect(bodyOf<SocialLoginResult>(res).isNewUser).toBe(false);
   });
 
   it('명부에 아직 연결되지 않은 회원이면 학교 계정 이메일로 연결한다', async () => {
@@ -231,13 +264,31 @@ describe('POST /auth/social', () => {
   it('명부에 없는 학교 이메일이면 방문객으로 만들고 verifiedAt 은 null 이다', async () => {
     fakeMembers.findByEmail.mockResolvedValue(null);
     fakeUsers.findById.mockResolvedValue(user({ schoolMemberId: null, verifiedAt: null }));
+    fakeAppUser.buildAppUser.mockResolvedValue(
+      appUser({
+        accountType: 'visitor',
+        studentNo: null,
+        class: null,
+        role: 'student',
+        assigned: false,
+        verified: false,
+        verifiedAt: null,
+        operatingBooths: [],
+      }),
+    );
 
     const res = await request(app)
       .post('/auth/social')
       .send({ provider: 'google', token: 'google-id-token' });
 
     expect(res.status).toBe(200);
-    expect(bodyOf<SocialLoginResult>(res).user).toMatchObject({ schoolMemberId: null });
+    expect(bodyOf<SocialLoginResult>(res).user).toMatchObject({
+      accountType: 'visitor',
+      assigned: false,
+    });
+    expect(fakeAppUser.buildAppUser).toHaveBeenCalledWith(
+      expect.objectContaining({ schoolMemberId: null }),
+    );
     expect(fakeUsers.insert).toHaveBeenCalledWith(
       expect.objectContaining({ schoolMemberId: null }),
       {},
@@ -264,7 +315,7 @@ describe('POST /auth/social', () => {
     );
   });
 
-  it('탈퇴한 계정(auth_provider · auth_subject 가 같은 deleted_at 회원)이면 403 FORBIDDEN', async () => {
+  it('탈퇴한 계정(auth_provider · auth_subject 가 같은 deleted_at 회원)이면 401 UNAUTHORIZED', async () => {
     fakeUsers.findByAuthIncludingDeleted.mockResolvedValue(
       user({ deletedAt: '2026-11-30T00:00:00.000Z' }),
     );
@@ -273,10 +324,11 @@ describe('POST /auth/social', () => {
       .post('/auth/social')
       .send({ provider: 'google', token: 'google-id-token' });
 
-    expect(res.status).toBe(403);
-    expect(res.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ code: 'UNAUTHORIZED' });
     expect(fakeUsers.insert).not.toHaveBeenCalled();
     expect(fakeTokens.insert).not.toHaveBeenCalled();
+    expect(fakeAppUser.buildAppUser).not.toHaveBeenCalled();
   });
 
   it('소셜 토큰을 확인하지 못하면 401 UNAUTHORIZED 이고 회원을 만들지 않는다', async () => {
@@ -355,7 +407,11 @@ describe('POST /auth/refresh', () => {
     const body = bodyOf<RefreshResult>(res);
     expect(body.refreshToken).not.toBe(token);
     expect(body.refreshToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(body.expiresIn).toBe(ACCESS_TOKEN_TTL_SECONDS);
+    expect(body.accessTokenExpiresIn).toBe(ACCESS_TOKEN_TTL_SECONDS);
+    expect(body.refreshTokenExpiresIn).toBe(REFRESH_TOKEN_TTL_SECONDS);
+    expect(body.tokenType).toBe('Bearer');
+    // 내부 값(refreshTokenId)은 응답에 나가지 않아요.
+    expect(body).not.toHaveProperty('refreshTokenId');
 
     const { payload } = await jwtVerify(body.accessToken, new TextEncoder().encode(SECRET));
     expect(payload.sub).toBe('42');

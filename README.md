@@ -63,20 +63,20 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ## API
 
-| 요청                       | 응답                                                                                          |
-| -------------------------- | --------------------------------------------------------------------------------------------- |
-| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`  |
-| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                   |
-| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                             |
-| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                  |
-| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409` |
-| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                |
-| `POST /auth/social`        | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 로그인 결과      |
-| `POST /auth/refresh`       | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                      |
-| `POST /auth/logout`        | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                             |
-| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                   |
-| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                             |
-| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`             |
+| 요청                       | 응답                                                                                                                    |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                            |
+| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                             |
+| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                                                       |
+| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                                            |
+| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                           |
+| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                          |
+| `POST /auth/social`        | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양) |
+| `POST /auth/refresh`       | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                |
+| `POST /auth/logout`        | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                       |
+| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                             |
+| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                       |
+| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                       |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
 
@@ -94,12 +94,12 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ### 앱 인증 (SRV-18)
 
-앱은 Google · 카카오 · Apple SDK 로 로그인한 뒤 받은 토큰을 `POST /auth/social` 로 보내요. 응답은 `{ accessToken, refreshToken, expiresIn, user }` 이고, `user` 는 `{ id, name, email, schoolMemberId }` 예요. Access 토큰은 HS256 JWT(30분)이고 `Authorization: Bearer <accessToken>` 으로 보내요. Refresh 토큰(30일)은 원문 대신 SHA-256 해시만 `refresh_tokens` 에 저장해요.
+앱은 Google · 카카오 · Apple SDK 로 로그인한 뒤 받은 토큰을 `POST /auth/social` 로 보내요. 응답은 API 명세(`디지텍 바자회 API`) 그대로 `{ accessToken, accessTokenExpiresIn, refreshToken, refreshTokenExpiresIn, tokenType, isNewUser, user }` 예요. `user` 는 `GET /users/me` 와 같은 모양(`id`, `name`, `email`, `provider`, `accountType`, `schoolAccount`, `studentNo`, `depositCode`, `class`, `role`, `teacherClasses`, `assigned`, `verified`, `verifiedAt`, `operatingBooths`)이고, `role` · `accountType` · `operatingBooths` 는 SRV-08 의 범위 계산을 그대로 써요. Access 토큰은 HS256 JWT(30분, `accessTokenExpiresIn` = 1800)이고 `Authorization: Bearer <accessToken>` 으로 보내요. Refresh 토큰(14일, `refreshTokenExpiresIn` = 1209600)은 원문 대신 SHA-256 해시만 `refresh_tokens` 에 저장해요.
 
 - `POST /auth/social` 본문: `{ "provider": "google" | "kakao" | "apple", "token": "…", "platform": "ios" | "android" | "web" }`. Google · Apple 은 ID 토큰, 카카오는 Access 토큰을 보내요. `platform` 은 생략하면 `null` 로 저장돼요.
-- `POST /auth/refresh` 는 토큰을 회전해요. 한 번 쓴 Refresh 토큰은 `rotated` 로 폐기되고, 폐기된 토큰을 다시 보내면 탈취 의심(`reuse_detected`)으로 그 회원의 모든 기기 토큰을 끊어요.
+- `POST /auth/refresh` 는 토큰을 회전해요. 응답은 `{ accessToken, accessTokenExpiresIn, refreshToken, refreshTokenExpiresIn, tokenType }` 이에요. 한 번 쓴 Refresh 토큰은 `rotated` 로 폐기되고, 폐기된 토큰을 다시 보내면 탈취 의심(`reuse_detected`)으로 그 회원의 모든 기기 토큰을 끊어요.
 - `POST /auth/logout` 은 그 Refresh 토큰만 `logout` 으로 폐기해요. 없는 · 이미 폐기된 토큰도 `204` 로 끝나요.
-- provider 가 확인해 준 `@sdh.hs.kr` 이메일이면 `school_members` 명부에서 같은 이메일을 찾아 `school_member_id` · `verified_at` 을 채워요. 명부에 없으면 방문객으로 남아요. 탈퇴한 계정(`deleted_at`)으로 다시 로그인하면 `403 FORBIDDEN` 이에요.
+- provider 가 확인해 준 `@sdh.hs.kr` 이메일이면 `school_members` 명부에서 같은 이메일을 찾아 `school_member_id` · `verified_at` 을 채워요. 명부에 없으면 방문객으로 남아요. 탈퇴한 계정(`deleted_at`)으로 다시 로그인하면 `401 UNAUTHORIZED` 예요. (API 명세상 `/auth/social` 이 돌려주는 것은 `400` · `401` · `429` 이고 `403` 이 아니에요)
 - 로그인 · 갱신에는 SRV-12 의 `login` 횟수 제한(IP 기준 1분 300번)을 걸어요.
 - `.env` 에 `GOOGLE_CLIENT_IDS` · `APPLE_CLIENT_IDS`(쉼표 구분 audience)를 적어야 각 provider 로그인이 동작해요. 카카오는 앱 키가 필요 없어요. (카카오 API 에 Access 토큰을 물어봐요)
 

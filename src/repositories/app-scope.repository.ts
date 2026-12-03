@@ -16,6 +16,16 @@ export interface ClassBooth {
   classId: number;
 }
 
+interface BoothNameRow extends RowDataPacket {
+  id: number;
+  name: string;
+}
+
+export interface BoothName {
+  boothId: number;
+  name: string;
+}
+
 /** 반들의 부스 (반장 · 담당 선생님이 운영하는 부스). 삭제된 부스는 빼요. */
 export async function findBoothsByClassIds(classIds: readonly number[]): Promise<ClassBooth[]> {
   if (classIds.length === 0) {
@@ -50,4 +60,23 @@ export async function findCashierBoothIds(userId: number): Promise<number[]> {
   );
 
   return rows.map((row) => row.booth_id);
+}
+
+/** 부스 이름 (로그인 응답의 operatingBooths[].name). 삭제된 부스는 빼요. */
+export async function findBoothNamesByIds(boothIds: readonly number[]): Promise<BoothName[]> {
+  if (boothIds.length === 0) {
+    return [];
+  }
+
+  const placeholders = boothIds.map(() => '?').join(', ');
+  const [rows] = await getPool().execute<BoothNameRow[]>(
+    `SELECT id, name
+     FROM booths
+     WHERE id IN (${placeholders})
+       AND deleted_at IS NULL
+     ORDER BY id`,
+    [...boothIds],
+  );
+
+  return rows.map((row) => ({ boothId: row.id, name: row.name }));
 }

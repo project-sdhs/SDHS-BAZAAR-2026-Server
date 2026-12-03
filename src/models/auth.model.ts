@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import type { AppUser } from './app-user.model.js';
 import type { AuthProvider } from './user.model.js';
 
 /**
@@ -49,30 +50,32 @@ export const refreshTokenBody = z.object(
   bodyError,
 );
 
-/** 앱이 로그인 직후 화면에 보여 줄 회원 정보 (자세한 정보는 SRV-19 /me 에서 조회) */
-export interface AuthUser {
-  id: number;
-  name: string | null;
-  email: string | null;
-  /** 학교 명부(school_members)에 연결됐으면 그 id, 방문객이면 null */
-  schoolMemberId: number | null;
-}
+/** Authorization 헤더에 쓰는 토큰 종류 (API 명세 tokenType) */
+export const TOKEN_TYPE = 'Bearer';
 
-/** 로그인 · 갱신 응답의 토큰 묶음 */
+/** 로그인 · 갱신 응답의 토큰 묶음 (API 명세 필드 이름 그대로) */
 export interface IssuedTokens {
   /** Authorization: Bearer <accessToken> 으로 보내는 JWT */
   accessToken: string;
+  /** accessToken 이 만료될 때까지 남은 초 (1800 = 30분) */
+  accessTokenExpiresIn: number;
   /** /auth/refresh · /auth/logout 에 보내는 무작위 문자열 (서버에는 해시만 저장) */
   refreshToken: string;
-  /** accessToken 이 만료될 때까지 남은 초 */
-  expiresIn: number;
+  /** refreshToken 이 만료될 때까지 남은 초 (1209600 = 14일) */
+  refreshTokenExpiresIn: number;
+  /** 토큰 종류. 항상 "Bearer" */
+  tokenType: typeof TOKEN_TYPE;
 }
 
 export type SocialLoginInput = z.infer<typeof socialLoginBody>;
 export type RefreshTokenInput = z.infer<typeof refreshTokenBody>;
 
-/** POST /auth/social 응답 */
-export type SocialLoginResult = IssuedTokens & { user: AuthUser };
+/** POST /auth/social 응답 — user 는 GET /users/me 와 같은 모양이에요. */
+export type SocialLoginResult = IssuedTokens & {
+  /** 이번 로그인으로 회원이 새로 만들어졌는지 */
+  isNewUser: boolean;
+  user: AppUser;
+};
 
 /** POST /auth/refresh 응답 */
 export type RefreshResult = IssuedTokens;

@@ -11,8 +11,8 @@ const MIN_SECRET_LENGTH = 32;
 /** Access 토큰 유효 시간(초). 30분이고, 만료되면 앱이 /auth/refresh 로 새로 받아요. */
 export const ACCESS_TOKEN_TTL_SECONDS = 30 * 60;
 
-/** Refresh 토큰 유효 시간(초). 30일 동안 앱을 다시 열어도 로그인이 유지돼요. */
-export const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
+/** Refresh 토큰 유효 시간(초). 14일(1209600초) 동안 앱을 다시 열어도 로그인이 유지돼요. */
+export const REFRESH_TOKEN_TTL_SECONDS = 14 * 24 * 60 * 60;
 
 /**
  * .env 의 JWT_ACCESS_SECRET 을 jose 가 쓰는 바이트 배열로 돌려줘요.
