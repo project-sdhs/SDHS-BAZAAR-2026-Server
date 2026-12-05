@@ -63,19 +63,30 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ## API
 
-| 요청                       | 응답                                                                                          |
-| -------------------------- | --------------------------------------------------------------------------------------------- |
-| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`  |
-| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                   |
-| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                             |
-| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                  |
-| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409` |
-| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                |
-| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                   |
-| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                             |
-| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`             |
+| 요청                       | 응답                                                                                           |
+| -------------------------- | ---------------------------------------------------------------------------------------------- |
+| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`   |
+| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                    |
+| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                              |
+| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                   |
+| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`  |
+| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                 |
+| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                    |
+| `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`           |
+| `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404` |
+| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                              |
+| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`              |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
+
+### 부스 상세 · 메뉴 (SRV-23)
+
+앱 로그인(`Authorization: Bearer <accessToken>`)이 필요해요. 앱이 공개되지 않았으면 `503` `APP_NOT_OPEN`.
+
+- `GET /booths/{id}` — 부스 목록의 부스 모양에 `description`(소개, 마크다운 가능) · `staff`(운영진 `{ name, role }`)를 더해 돌려줘요. `role` 은 `class_leader`(반장) · `cashier`(캐셔)예요. 반장이 캐셔로도 지정돼 있으면 반장 하나만 나와요.
+- `GET /booths/{id}/menus` — `{ id, name, description, price, onSale, sortOrder, imageUrl }` 를 표시 순서대로 돌려줘요. `onSale=true` 면 판매 중인 메뉴만, `onSale=false` 면 판매하지 않는 메뉴만, 없으면 모두 돌려줘요. 그 밖의 값은 `400` `VALIDATION_FAILED` (`fields.onSale`).
+- 숨김(`hidden`) · 삭제(`deleted_at`)된 부스는 두 API 모두 `404` `NOT_FOUND` 예요. 없는 부스와 똑같이 알려 줘요.
+- `/booths` 에 고정 경로 라우터(`/booths/map` 같은 것)를 붙일 때는 `/:id` 보다 먼저 붙여야 해요.
 
 ### 이미지 정적 서빙
 
