@@ -4,7 +4,8 @@ import type { ParsedQs } from 'qs';
 
 import type { AppScope, BoothRole } from '../models/app-scope.model.js';
 import { canManageClass, canOperateBooth, computeAppScope } from '../services/app-scope.service.js';
-import { BadRequestError, ForbiddenError } from '../utils/http-error.js';
+import { ForbiddenError } from '../utils/http-error.js';
+import { idParam } from '../utils/id-param.js';
 import type { AppAuthLocals } from './app-auth.js';
 
 /** requireAppAuth → loadAppScope 를 지난 요청의 res.locals */
@@ -25,19 +26,6 @@ export const loadAppScope: ScopeHandler = async (_req, res, next) => {
   res.locals.scope = await computeAppScope(res.locals.auth.user);
   next();
 };
-
-/** 경로의 :param 을 양의 정수 id 로 바꿔요. 아니면 400 */
-function idParam(params: ParamsDictionary, name: string): number {
-  const value = params[name];
-  if (
-    typeof value !== 'string' ||
-    !/^[1-9]\d*$/.test(value) ||
-    !Number.isSafeInteger(Number(value))
-  ) {
-    throw new BadRequestError({ fields: { [name]: 'id 는 1 이상의 정수여야 해요.' } });
-  }
-  return Number(value);
-}
 
 /**
  * 경로의 부스(:param, 기본 :id)를 운영(반장 · 캐셔)할 수 있어야 통과해요. 아니면 403 FORBIDDEN

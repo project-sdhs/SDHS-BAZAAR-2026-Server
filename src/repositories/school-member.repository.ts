@@ -1,4 +1,5 @@
 import type { RowDataPacket } from 'mysql2';
+import type { PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
 import type {
@@ -71,14 +72,39 @@ export async function findById(id: number): Promise<SchoolMember | null> {
 }
 
 // 학교 이메일로 구성원 조회
-export async function findByEmail(email: string): Promise<SchoolMember | null> {
-  const [rows] = await getPool().execute<SchoolMemberRow[]>(
+// connection 을 넘기면 그 트랜잭션에서 실행하고 그 행을 잠가요. (FOR UPDATE → 명부 한 줄에 회원이 둘 붙지 않게)
+export async function findByEmail(
+  email: string,
+  connection?: PoolConnection,
+): Promise<SchoolMember | null> {
+  const executor = connection ?? getPool();
+
+  const [rows] = await executor.execute<SchoolMemberRow[]>(
     `SELECT *
      FROM school_members
      WHERE email = ? AND deleted_at IS NULL
-     LIMIT 1`,
+     LIMIT 1
+     ${connection ? 'FOR UPDATE' : ''}`,
     [email.toLowerCase()],
   );
 
   return rows.length > 0 ? toSchoolMember(rows[0]) : null;
+}
+
+/**
+ * 구성원의 반장 표시를 끄어요. (SRV-19 계정 삭제)
+ * 탈퇴한 회원이 반장으로 남아 그 반의 부스를 운영하지 못하게 해요. (탈퇴를 막는 대신 권한을 끔)
+ *
+ * connection 을 넘기면 그 트랜잭션에서 실행해요.
+ */
+export async function clearClassLeader(id: number, connection?: PoolConnection): Promise<void> {
+  const executor = connection ?? getPool();
+
+  await executor.execute(
+    `UPDATE school_members
+     SET is_class_leader = FALSE
+     WHERE id = ?
+       AND deleted_at IS NULL`,
+    [id],
+  );
 }
