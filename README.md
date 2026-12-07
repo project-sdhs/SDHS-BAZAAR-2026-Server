@@ -75,10 +75,22 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `POST /auth/refresh`       | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                |
 | `POST /auth/logout`        | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                       |
 | `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                             |
+| `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                    |
+| `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                          |
 | 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                       |
 | 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                       |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
+
+### 부스 상세 · 메뉴 (SRV-23)
+
+앱 로그인(`Authorization: Bearer <accessToken>`)이 필요해요. 앱이 공개되지 않았으면 `503` `APP_NOT_OPEN`.
+
+- `GET /booths/{id}` — 부스 목록의 부스 모양에 `description`(소개, 마크다운 가능) · `staff`(운영진)를 더해 돌려줘요. 운영진 한 사람은 `{ name, role, className }` 이고, `role` 은 `class_leader`(반장) · `cashier`(캐셔)예요. `className` 은 반장이면 부스의 반(`2학년 3반`), 캐셔면 그 사람의 반이고 반이 없으면 `null` 이에요. 반장이 캐셔로도 지정돼 있으면 반장 하나만 나와요.
+- `status` 는 `manual_status` 만 쓰지 않고 운영 시간(Asia/Seoul)까지 보고 계산해요(SRV-13 `checkBoothOperation`). `preparing` 은 손으로 준비 중이거나 운영 시작 전, `open` 은 운영 시간 안이며 손으로 마감하지 않은 상태(주문 일시 정지 포함), `closed` 는 손으로 마감했거나 운영 종료 후예요. 목록(SRV-21) · 인기 부스(SRV-22)도 같은 함수(`computeBoothStatus`)로 계산해요.
+- `GET /booths/{id}/menus` — `{ id, name, description, price, onSale, sortOrder, imageUrl }` 를 표시 순서대로 돌려줘요. `onSale=true` 면 판매 중인 메뉴만, `onSale=false` 면 판매하지 않는 메뉴만, 없으면 모두 돌려줘요. 그 밖의 값은 `400` `VALIDATION_FAILED` (`fields.onSale`).
+- 숨김(`hidden`) · 삭제(`deleted_at`)된 부스는 두 API 모두 `404` `NOT_FOUND` 예요. 없는 부스와 똑같이 알려 줘요.
+- `:id` 가 숫자가 아니면(`/booths/map` 같은 고정 경로) 이 라우터가 `next('route')` 로 다음 라우터에 넘겨요. 그래서 고정 경로 라우터를 `/:id` 보다 먼저 붙이지 않아도 돼요. 아무 라우터도 받지 않으면 공통 `404` `NOT_FOUND` 예요.
 
 ### 이미지 정적 서빙
 
