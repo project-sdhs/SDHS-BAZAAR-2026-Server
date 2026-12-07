@@ -26,19 +26,12 @@ import {
 } from '../src/services/admin-scope.service.js';
 
 // CI에는 MySQL이 없어서 저장소들을 가짜로 바꿔서 테스트해요.
-const scopes = vi.hoisted(() => ({
-  findBoothIdsByAdminId: vi.fn(),
-  findClassIdsByAdminId: vi.fn(),
-}));
 const users = vi.hoisted(() => ({ findById: vi.fn() }));
 const members = vi.hoisted(() => ({ findById: vi.fn() }));
-const classTeachers = vi.hoisted(() => ({ findBySchoolMemberId: vi.fn() }));
 const appScopes = vi.hoisted(() => ({ findBoothsByClassIds: vi.fn() }));
 
-vi.mock('../src/repositories/admin-scope.repository.js', () => scopes);
 vi.mock('../src/repositories/user.repository.js', () => users);
 vi.mock('../src/repositories/school-member.repository.js', () => members);
-vi.mock('../src/repositories/class-teacher.repository.js', () => classTeachers);
 vi.mock('../src/repositories/app-scope.repository.js', () => appScopes);
 
 /** 반 → 부스 (8반: 23번 부스, 9반: 31 · 32번 부스) */
@@ -108,11 +101,8 @@ function makeMember(overrides: Partial<SchoolMember> = {}): SchoolMember {
 
 beforeEach(() => {
   vi.resetAllMocks();
-  scopes.findBoothIdsByAdminId.mockResolvedValue([]);
-  scopes.findClassIdsByAdminId.mockResolvedValue([]);
   users.findById.mockResolvedValue(makeUser());
   members.findById.mockResolvedValue(makeMember());
-  classTeachers.findBySchoolMemberId.mockResolvedValue([]);
   appScopes.findBoothsByClassIds.mockImplementation((classIds: number[]) =>
     Promise.resolve(
       classIds.flatMap((classId) =>
@@ -135,21 +125,26 @@ describe('computeAdminScope', () => {
       canReviewCharges: true,
     });
     // all 이면 담당 부스 · 반을 조회하지 않아요.
-    expect(scopes.findBoothIdsByAdminId).not.toHaveBeenCalled();
     expect(appScopes.findBoothsByClassIds).not.toHaveBeenCalled();
+    expect(users.findById).not.toHaveBeenCalled();
   });
 
-  it('scope_all 이 켜진 계정도 모든 부스 · 반을 담당하되 검토 권한은 계정 값을 따른다', async () => {
+  it('선생님도 모든 부스 · 반을 담당하고 결제 · 입금 검토 권한을 모두 갖는다', async () => {
     const scope = await computeAdminScope(
-      makeAccount({ role: 'teacher', scopeAll: true, canReviewPayments: true }),
+      makeAccount({ role: 'teacher', canReviewPayments: false, canReviewCharges: false }),
     );
 
-    expect(scope).toMatchObject({
+    expect(scope).toEqual<AdminScope>({
       role: 'teacher',
       all: true,
+      boothIds: [],
+      classIds: [],
       canReviewPayments: true,
-      canReviewCharges: false,
+      canReviewCharges: true,
     });
+    // 선생님도 담당 반 · 부스를 따로 계산하지 않아요.
+    expect(appScopes.findBoothsByClassIds).not.toHaveBeenCalled();
+    expect(members.findById).not.toHaveBeenCalled();
   });
 
   it('반장은 반장 플래그가 켜진 반의 부스를 담당한다', async () => {
@@ -172,41 +167,28 @@ describe('computeAdminScope', () => {
     expect(appScopes.findBoothsByClassIds).not.toHaveBeenCalled();
   });
 
-  it('직접 지정한 담당 부스 · 반은 역할과 상관없이 합쳐지고, 중복은 빼고 정렬한다', async () => {
-    scopes.findBoothIdsByAdminId.mockResolvedValue([31, 23]);
-    scopes.findClassIdsByAdminId.mockResolvedValue([9, 8]);
+  it('반장 범위는 반장 플래그에서만 나온다 (scope_all 이 켜져 있어도 전체 범위가 아니다)', async () => {
+    const scope = await computeAdminScope(makeAccount({ scopeAll: true }));
 
-    const scope = await computeAdminScope(makeAccount());
-
-    expect(scope.boothIds).toEqual([23, 31]);
-    expect(scope.classIds).toEqual([8, 9]);
+    expect(scope.all).toBe(false);
+    expect(scope.boothIds).toEqual([23]);
+    expect(scope.classIds).toEqual([8]);
   });
 
-  it('선생님은 담당 반과 백오피스 담당 반을 합치고, 부스는 직접 지정한 것만 담당한다', async () => {
-    members.findById.mockResolvedValue(
-      makeMember({ memberType: 'teacher', classId: null, isClassLeader: false }),
-    );
-    classTeachers.findBySchoolMemberId.mockResolvedValue([
-      { classId: 9, isHomeroom: true },
-      { classId: 8, isHomeroom: true },
-    ]);
-    scopes.findClassIdsByAdminId.mockResolvedValue([10]);
-    scopes.findBoothIdsByAdminId.mockResolvedValue([41]);
+  it('반장이 내려오면(플래그 꺼짐) scope_all 이 켜져 있어도 범위가 바로 빈다', async () => {
+    members.findById.mockResolvedValue(makeMember({ isClassLeader: false }));
 
-    const scope = await computeAdminScope(makeAccount({ role: 'teacher' }));
+    const scope = await computeAdminScope(makeAccount({ scopeAll: true }));
 
-    expect(scope.role).toBe('teacher');
-    expect(scope.classIds).toEqual([8, 9, 10]);
-    expect(scope.boothIds).toEqual([41]);
-    expect(appScopes.findBoothsByClassIds).not.toHaveBeenCalled();
+    expect(scope.all).toBe(false);
+    expect(scope.boothIds).toEqual([]);
+    expect(scope.classIds).toEqual([]);
   });
 
-  it('연결된 앱 회원이 없으면(반장 계정 연결 없음) 직접 지정한 범위만 쓴다', async () => {
-    scopes.findBoothIdsByAdminId.mockResolvedValue([23]);
-
+  it('반장 계정에 앱 회원이 연결돼 있지 않으면 범위가 빈다', async () => {
     const scope = await computeAdminScope(makeAccount({ userId: null }));
 
-    expect(scope.boothIds).toEqual([23]);
+    expect(scope.boothIds).toEqual([]);
     expect(scope.classIds).toEqual([]);
     expect(users.findById).not.toHaveBeenCalled();
   });
@@ -221,7 +203,7 @@ describe('computeAdminScope', () => {
     expect(members.findById).not.toHaveBeenCalled();
   });
 
-  it('검토 권한은 관리자가 아니면 계정에 지정된 값을 그대로 쓴다', async () => {
+  it('검토 권한은 관리자 · 선생님이 아니면 계정에 지정된 값을 그대로 쓴다', async () => {
     const scope = await computeAdminScope(
       makeAccount({ canReviewPayments: true, canReviewCharges: false }),
     );
@@ -367,15 +349,22 @@ describe('requireAdminBooth', () => {
     expect(other.body).toMatchObject({ code: 'FORBIDDEN' });
   });
 
-  it('관리자(all)는 모든 부스를 통과한다', async () => {
-    const res = await request(
+  it('관리자 · 선생님(all)은 모든 부스를 통과한다', async () => {
+    const admin = await request(
       appWithScope({
         account: makeAccount({ role: 'admin', scopeAll: true }),
         middlewares: [requireAdminBooth()],
       }),
     ).get('/x/999');
+    expect(admin.status).toBe(200);
 
-    expect(res.status).toBe(200);
+    const teacher = await request(
+      appWithScope({
+        account: makeAccount({ role: 'teacher' }),
+        middlewares: [requireAdminBooth()],
+      }),
+    ).get('/x/999');
+    expect(teacher.status).toBe(200);
   });
 
   it('id 가 1 이상의 정수가 아니면 400 VALIDATION_FAILED', async () => {
@@ -424,14 +413,17 @@ describe('requireAdminCapability', () => {
     expect(charges.status).toBe(200);
   });
 
-  it('관리자 역할은 검토 권한을 모두 갖는다', async () => {
-    const res = await request(
-      appWithScope({
-        account: makeAccount({ role: 'admin' }),
-        middlewares: [requireAdminCapability('payments'), requireAdminCapability('charges')],
-      }),
-    ).get('/x/1');
+  it('관리자 · 선생님 역할은 검토 권한을 모두 갖는다', async () => {
+    const middlewares = [requireAdminCapability('payments'), requireAdminCapability('charges')];
 
-    expect(res.status).toBe(200);
+    const admin = await request(
+      appWithScope({ account: makeAccount({ role: 'admin' }), middlewares }),
+    ).get('/x/1');
+    expect(admin.status).toBe(200);
+
+    const teacher = await request(
+      appWithScope({ account: makeAccount({ role: 'teacher' }), middlewares }),
+    ).get('/x/1');
+    expect(teacher.status).toBe(200);
   });
 });

@@ -10,7 +10,8 @@ import {
   computeAdminScope,
   hasAdminCapability,
 } from '../services/admin-scope.service.js';
-import { BadRequestError, ForbiddenError } from '../utils/http-error.js';
+import { ForbiddenError } from '../utils/http-error.js';
+import { idParam } from '../utils/id-param.js';
 import type { AdminAuthLocals } from './admin-auth.js';
 
 /** requireAdminSession → loadAdminScope 를 지난 요청의 res.locals */
@@ -35,19 +36,6 @@ export const loadAdminScope: ScopeHandler = async (_req, res, next) => {
   res.locals.adminScope = await computeAdminScope(res.locals.admin.account);
   next();
 };
-
-/** 경로의 :param 을 양의 정수 id 로 바꿔요. 아니면 400 */
-function idParam(params: ParamsDictionary, name: string): number {
-  const value = params[name];
-  if (
-    typeof value !== 'string' ||
-    !/^[1-9]\d*$/.test(value) ||
-    !Number.isSafeInteger(Number(value))
-  ) {
-    throw new BadRequestError({ fields: { [name]: 'id 는 1 이상의 정수여야 해요.' } });
-  }
-  return Number(value);
-}
 
 /**
  * 관리자 계정의 역할이 roles 중 하나여야 통과해요. 아니면 403 NOT_ADMIN

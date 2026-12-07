@@ -11,7 +11,7 @@ export interface AdminScope {
   /** 관리자 계정의 역할 (admin_accounts.role) */
   role: AdminRole;
 
-  /** 모든 부스 · 반을 담당해요. (관리자 역할이거나 scope_all 이 켜진 계정) */
+  /** 모든 부스 · 반을 담당해요. (관리자 · 선생님 역할) */
   all: boolean;
 
   /** 담당 부스 id (오름차순). all 이면 빈 배열이에요. */
@@ -19,16 +19,15 @@ export interface AdminScope {
 
   /**
    * 담당 반 id (오름차순). all 이면 빈 배열이에요.
-   * - 선생님: 담당 반(class_teachers) · 백오피스 담당 반(admin_account_classes)
-   * - 반장: 반장 플래그가 켜진 자기 반
+   * - 반장: 반장 플래그(school_members.is_class_leader)가 켜진 자기 반
    * API 응답의 scope 에는 없는 값이라 toAdminScopePayload 로 빼고 내보내요.
    */
   classIds: number[];
 
-  /** 결제 취소 · 환불을 검토할 수 있어요. (admin_accounts.can_review_payments) */
+  /** 결제 취소 · 환불을 검토할 수 있어요. (관리자 · 선생님이면 항상 true) */
   canReviewPayments: boolean;
 
-  /** 입금 · 충전을 검토할 수 있어요. (admin_accounts.can_review_charges) */
+  /** 입금 · 충전을 검토할 수 있어요. (관리자 · 선생님이면 항상 true) */
   canReviewCharges: boolean;
 }
 
