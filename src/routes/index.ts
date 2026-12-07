@@ -13,5 +13,6 @@ router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 
 // 부스 (SRV-22 인기 부스)
-// `/popular` 같은 고정 경로는 부스 상세(SRV-23)의 `/:id` 보다 먼저 붙여야 해요.
+// `/popular` 같은 고정 경로는 안전하게 부스 상세(SRV-23)의 `/:id` 보다 먼저 붙여요.
+// (SRV-23 상세는 숫자가 아닌 id 를 `next('route')` 로 넘기니, 순서가 바뀌어도 404 로 가로채지 않아요)
 router.use('/booths', boothPopularRouter);

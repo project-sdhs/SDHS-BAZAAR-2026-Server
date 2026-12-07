@@ -40,7 +40,11 @@ export async function getPopularBooths(now: Date = new Date()): Promise<BoothPop
     // Redis를 사용할 수 없어도 인기 부스는 DB에서 집계해요.
   }
 
-  const rows = await boothPopularRepository.findPopularBooths(businessDate, POPULAR_BOOTH_LIMIT);
+  const rows = await boothPopularRepository.findPopularBooths(
+    businessDate,
+    POPULAR_BOOTH_LIMIT,
+    now,
+  );
 
   const result: BoothPopularResponse = {
     // 캐시에 담긴 값은 최대 60초 전 집계라서, 기준 시각도 그때 것을 그대로 보내요.

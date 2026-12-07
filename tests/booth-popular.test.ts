@@ -223,6 +223,7 @@ describe('GET /booths/popular', () => {
     expect(fakePopular.findPopularBooths).toHaveBeenCalledExactlyOnceWith(
       expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
       10,
+      expect.any(Date),
     );
   });
 
@@ -316,7 +317,11 @@ describe('getPopularBooths 기준 시각 · 날짜 경계', () => {
     const result = await getPopularBooths(new Date('2026-12-06T15:00:00.000Z'));
 
     expect(result.baseTime).toBe('2026-12-06T15:00:00.000Z');
-    expect(fakePopular.findPopularBooths).toHaveBeenCalledExactlyOnceWith('2026-12-07', 10);
+    expect(fakePopular.findPopularBooths).toHaveBeenCalledExactlyOnceWith(
+      '2026-12-07',
+      10,
+      new Date('2026-12-06T15:00:00.000Z'),
+    );
     expect(fakeCache.setCache).toHaveBeenCalledExactlyOnceWith(
       popularBoothCacheKey('2026-12-07'),
       result,
@@ -327,6 +332,10 @@ describe('getPopularBooths 기준 시각 · 날짜 경계', () => {
   it('한국 시간 자정 1초 전은 아직 그날 날짜로 집계한다', async () => {
     await getPopularBooths(new Date('2026-12-06T14:59:59.000Z'));
 
-    expect(fakePopular.findPopularBooths).toHaveBeenCalledExactlyOnceWith('2026-12-06', 10);
+    expect(fakePopular.findPopularBooths).toHaveBeenCalledExactlyOnceWith(
+      '2026-12-06',
+      10,
+      new Date('2026-12-06T14:59:59.000Z'),
+    );
   });
 });

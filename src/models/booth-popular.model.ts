@@ -21,6 +21,11 @@ export interface BoothPopularItem {
   minPrice: number | null;
   /** 오늘(Asia/Seoul 기준) 완료된 결제 수. 환불된 결제는 빼요. */
   paymentCount: number;
+  /**
+   * 운영 상태. `manual_status` 만 쓰지 않고 운영 시간(Asia/Seoul)까지 보고 계산해요.
+   * (SRV-13 `checkBoothOperation` → `computeBoothStatus`) 운영 전 · 준비 중 preparing,
+   * 운영 후 · 마감 closed, 운영 시간 안이면 open 이에요.
+   */
   status: BoothStatus;
   imageUrl: string | null;
 }

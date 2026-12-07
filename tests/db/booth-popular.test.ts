@@ -32,6 +32,9 @@ import {
 
 const anyString = expect.any(String) as string;
 
+/** 운영 시간(10:00~15:00) 안의 시각 — 한국 시간 12:00. 상태 계산을 실행 시각과 무관하게 확인해요. */
+const NOON = new Date('2026-12-07T03:00:00.000Z');
+
 /** 오늘(한국 날짜) · 어제 */
 function addDays(date: string, days: number): string {
   const base = new Date(`${date}T00:00:00.000Z`);
@@ -188,7 +191,7 @@ describe('booth-popular.repository (실제 DB)', () => {
   });
 
   it('오늘 완료 결제 수가 많은 공개 부스부터 돌려준다', async () => {
-    const items = await findPopularBooths(businessDate, 10);
+    const items = await findPopularBooths(businessDate, 10, NOON);
 
     expect(items).toEqual([
       {
@@ -213,7 +216,7 @@ describe('booth-popular.repository (실제 DB)', () => {
   });
 
   it('숨김 · 삭제된 부스는 결제가 많아도 순위에서 뺀다', async () => {
-    const items = await findPopularBooths(businessDate, 10);
+    const items = await findPopularBooths(businessDate, 10, NOON);
 
     const boothIds = items.map((item) => item.boothId);
 
@@ -222,14 +225,38 @@ describe('booth-popular.repository (실제 DB)', () => {
     expect(boothIds).toHaveLength(2);
   });
 
+  it('운영 시간 밖이면 manual_status 가 open 이어도 preparing 이다', async () => {
+    // 기준 시각은 12:00 — 13:00 에 여는 부스로 바꿔요. (손으로 준비 중이 아니어도 운영 전이면 preparing)
+    await connection.query(
+      "UPDATE booths SET open_time = '13:00:00', close_time = '15:00:00' WHERE id = ?",
+      [openBoothId],
+    );
+
+    const items = await findPopularBooths(businessDate, 10, NOON);
+
+    expect(items.find((item) => item.boothId === openBoothId)?.status).toBe('preparing');
+  });
+
+  it('운영이 끝났으면 manual_status 가 open 이어도 closed 이다', async () => {
+    // 기준 시각은 12:00 — 11:00 에 닫는 부스로 바꿔요.
+    await connection.query(
+      "UPDATE booths SET open_time = '09:00:00', close_time = '11:00:00' WHERE id = ?",
+      [openBoothId],
+    );
+
+    const items = await findPopularBooths(businessDate, 10, NOON);
+
+    expect(items.find((item) => item.boothId === openBoothId)?.status).toBe('closed');
+  });
+
   it('환불 · 어제 · 삭제된 결제는 세지 않는다', async () => {
-    const items = await findPopularBooths(businessDate, 10);
+    const items = await findPopularBooths(businessDate, 10, NOON);
 
     expect(items.find((item) => item.boothId === openBoothId)?.paymentCount).toBe(3);
   });
 
   it('그날 완료 결제가 있는 부스가 없으면 빈 배열이다', async () => {
-    const items = await findPopularBooths(addDays(businessDate, -7), 10);
+    const items = await findPopularBooths(addDays(businessDate, -7), 10, NOON);
 
     expect(items).toEqual([]);
   });
@@ -258,7 +285,7 @@ describe('booth-popular.repository (실제 DB)', () => {
       );
     }
 
-    const items = await findPopularBooths(businessDate, 10);
+    const items = await findPopularBooths(businessDate, 10, NOON);
 
     // 3건인 공개 부스 → 1건인 준비 중 부스 → 결제 1건짜리 추가 부스 8개
     expect(items.map((item) => item.boothId)).toEqual([

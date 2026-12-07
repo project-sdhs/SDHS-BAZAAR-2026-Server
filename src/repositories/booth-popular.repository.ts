@@ -2,6 +2,7 @@ import type { RowDataPacket } from 'mysql2';
 
 import { getPool } from '../db/pool.js';
 import type { BoothPopularItem, BoothStatus } from '../models/booth-popular.model.js';
+import { computeBoothStatus } from '../services/booth-operation.service.js';
 
 /**
  * SRV-22: 인기 부스 상위 10 집계 저장소.
@@ -17,6 +18,9 @@ interface BoothPopularRow extends RowDataPacket {
   booth_id: number;
   name: string;
   manual_status: BoothStatus;
+  ordering_paused: number;
+  open_time_seconds: string;
+  close_time_seconds: string;
   min_price: number | string | null;
   image_url: string | null;
   payment_count: number | string;
@@ -33,6 +37,9 @@ const SELECT_POPULAR = `
     b.id AS booth_id,
     b.name,
     b.manual_status,
+    b.ordering_paused,
+    TIME_FORMAT(b.open_time, '%H:%i:%s') AS open_time_seconds,
+    TIME_FORMAT(b.close_time, '%H:%i:%s') AS close_time_seconds,
     b.min_price,
     b.image_url,
     counts.payment_count,
@@ -75,10 +82,13 @@ function toLocationLabel(row: BoothPopularRow): string | null {
 /**
  * 오늘 완료된 결제가 많은 부스부터 `limit` 개를 돌려줘요. (순위는 서비스가 매겨요)
  * 결제가 하나도 없으면 빈 배열이에요.
+ *
+ * `now` 는 운영 상태(status)를 계산할 시각이에요. 응답의 `baseTime` 과 같게 넘겨 주세요.
  */
 export async function findPopularBooths(
   businessDate: string,
   limit: number,
+  now: Date = new Date(),
 ): Promise<Omit<BoothPopularItem, 'rank'>[]> {
   if (!Number.isSafeInteger(limit) || limit <= 0) {
     throw new Error('조회 개수는 양의 정수여야 합니다.');
@@ -92,7 +102,19 @@ export async function findPopularBooths(
     locationLabel: toLocationLabel(row),
     minPrice: row.min_price === null ? null : Number(row.min_price),
     paymentCount: Number(row.payment_count),
-    status: row.manual_status,
+    // manual_status 만 쓰지 않고 운영 시간(Asia/Seoul)까지 보고 계산해요. (SRV-23 상세 · SRV-21 목록과 같은 함수)
+    status: computeBoothStatus(
+      {
+        id: row.booth_id,
+        name: row.name,
+        manualStatus: row.manual_status,
+        orderingPaused: row.ordering_paused === 1,
+        pausedAt: null,
+        openTime: row.open_time_seconds,
+        closeTime: row.close_time_seconds,
+      },
+      now,
+    ),
     imageUrl: row.image_url,
   }));
 }
