@@ -3,14 +3,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { withTransaction } from '../src/db/transaction.js';
 import * as creditRepository from '../src/repositories/credit.repository.js';
+import * as creditService from '../src/services/credit.service.js';
 import {
-  recordAdjustment,
   recordAdjustmentInTransaction,
-  recordCharge,
   recordChargeInTransaction,
-  recordPayment,
   recordPaymentInTransaction,
-  recordRefund,
   recordRefundInTransaction,
 } from '../src/services/credit.service.js';
 
@@ -37,6 +34,16 @@ const mockedWithTransaction = vi.mocked(withTransaction);
 
 const connection = {} as PoolConnection;
 
+// 서비스는 트랜잭션을 직접 열지 않아요. 테스트에서는 호출자가 여는 것처럼 감싸서 불러요.
+const recordCharge = (input: Parameters<typeof recordChargeInTransaction>[1]) =>
+  withTransaction((connection) => recordChargeInTransaction(connection, input));
+const recordPayment = (input: Parameters<typeof recordPaymentInTransaction>[1]) =>
+  withTransaction((connection) => recordPaymentInTransaction(connection, input));
+const recordRefund = (input: Parameters<typeof recordRefundInTransaction>[1]) =>
+  withTransaction((connection) => recordRefundInTransaction(connection, input));
+const recordAdjustment = (input: Parameters<typeof recordAdjustmentInTransaction>[1]) =>
+  withTransaction((connection) => recordAdjustmentInTransaction(connection, input));
+
 const USER_ID = 7;
 const ADMIN_ID = 3;
 const CHARGE_REQUEST_ID = 21;
@@ -62,6 +69,8 @@ describe('SRV-44 충전 원장', () => {
       userId: USER_ID,
       status: 'approved',
       amount: 10000,
+      bankDepositId: 55,
+      bankDepositAmount: 10000,
       approvedAt: new Date('2027-11-20T01:01:00.000Z'),
     });
 
@@ -84,18 +93,11 @@ describe('SRV-44 충전 원장', () => {
     expect(repository.updateUserCreditBalance).toHaveBeenCalledWith(connection, USER_ID, 15000);
   });
 
-  it('트랜잭션을 직접 열어서 실행한다', async () => {
-    repository.lockChargeRequest.mockResolvedValue({
-      id: CHARGE_REQUEST_ID,
-      userId: USER_ID,
-      status: 'approved',
-      amount: 1000,
-      approvedAt: new Date(),
-    });
-
-    await recordCharge({ userId: USER_ID, chargeRequestId: CHARGE_REQUEST_ID });
-
-    expect(mockedWithTransaction).toHaveBeenCalledTimes(1);
+  it('트랜잭션을 직접 여는 버전은 내보내지 않는다 (출처 상태 변경과 원장은 한 트랜잭션이어야 함)', () => {
+    expect(creditService).not.toHaveProperty('recordCharge');
+    expect(creditService).not.toHaveProperty('recordPayment');
+    expect(creditService).not.toHaveProperty('recordRefund');
+    expect(creditService).not.toHaveProperty('recordAdjustment');
   });
 
   it('InTransaction 은 트랜잭션을 새로 열지 않고 넘겨받은 connection 을 쓴다', async () => {
@@ -104,6 +106,8 @@ describe('SRV-44 충전 원장', () => {
       userId: USER_ID,
       status: 'approved',
       amount: 1000,
+      bankDepositId: 55,
+      bankDepositAmount: 1000,
       approvedAt: new Date(),
     });
 
@@ -123,6 +127,8 @@ describe('SRV-44 충전 원장', () => {
       userId: USER_ID,
       status: 'pending',
       amount: 10000,
+      bankDepositId: 55,
+      bankDepositAmount: 10000,
       approvedAt: null,
     });
 
@@ -143,6 +149,8 @@ describe('SRV-44 충전 원장', () => {
       userId: USER_ID,
       status: 'approved',
       amount: 10000,
+      bankDepositId: 55,
+      bankDepositAmount: 10000,
       approvedAt: null,
     });
 
@@ -154,12 +162,57 @@ describe('SRV-44 충전 원장', () => {
     ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
   });
 
+  it('은행 입금이 연결되지 않은 승인 요청은 409 CONFLICT 로 막는다 (규칙 19)', async () => {
+    repository.lockChargeRequest.mockResolvedValue({
+      id: CHARGE_REQUEST_ID,
+      userId: USER_ID,
+      status: 'approved',
+      amount: 10000,
+      bankDepositId: null,
+      bankDepositAmount: null,
+      approvedAt: new Date(),
+    });
+
+    await expect(
+      recordChargeInTransaction(connection, {
+        userId: USER_ID,
+        chargeRequestId: CHARGE_REQUEST_ID,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
+
+    expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
+    expect(repository.updateUserCreditBalance).not.toHaveBeenCalled();
+  });
+
+  it('입금 금액이 요청 금액과 다르면 409 CONFLICT 로 막는다 (규칙 20)', async () => {
+    repository.lockChargeRequest.mockResolvedValue({
+      id: CHARGE_REQUEST_ID,
+      userId: USER_ID,
+      status: 'approved',
+      amount: 10000,
+      bankDepositId: 55,
+      bankDepositAmount: 9000,
+      approvedAt: new Date(),
+    });
+
+    await expect(
+      recordChargeInTransaction(connection, {
+        userId: USER_ID,
+        chargeRequestId: CHARGE_REQUEST_ID,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
+
+    expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
+  });
+
   it('이미 크레딧으로 바꾼 충전 요청은 409 CONFLICT 로 막는다', async () => {
     repository.lockChargeRequest.mockResolvedValue({
       id: CHARGE_REQUEST_ID,
       userId: USER_ID,
       status: 'approved',
       amount: 10000,
+      bankDepositId: 55,
+      bankDepositAmount: 10000,
       approvedAt: new Date(),
     });
     repository.findLedgerEntryIdBySource.mockResolvedValue(99);
@@ -185,6 +238,8 @@ describe('SRV-44 충전 원장', () => {
       userId: 999,
       status: 'approved',
       amount: 10000,
+      bankDepositId: 55,
+      bankDepositAmount: 10000,
       approvedAt: new Date(),
     });
 
@@ -273,6 +328,22 @@ describe('SRV-44 결제 원장', () => {
     });
 
     expect(result.balanceAfter).toBe(0);
+  });
+
+  it('완료되지 않은 결제(이미 환불됨 등)는 409 CONFLICT 로 막는다 (규칙 13)', async () => {
+    repository.lockPayment.mockResolvedValue({
+      id: PAYMENT_ID,
+      userId: USER_ID,
+      status: 'refunded',
+      totalAmount: 3000,
+    });
+
+    await expect(
+      recordPaymentInTransaction(connection, { userId: USER_ID, paymentId: PAYMENT_ID }),
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
+
+    expect(repository.insertCreditLedgerEntry).not.toHaveBeenCalled();
+    expect(repository.updateUserCreditBalance).not.toHaveBeenCalled();
   });
 
   it('이미 차감한 결제는 409 CONFLICT', async () => {

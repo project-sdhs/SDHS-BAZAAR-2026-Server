@@ -7,11 +7,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closePool, getPool } from '../../src/db/pool.js';
 import { withTransaction } from '../../src/db/transaction.js';
 import {
-  recordAdjustment,
-  recordCharge,
+  recordAdjustmentInTransaction,
   recordChargeInTransaction,
-  recordPayment,
-  recordRefund,
+  recordPaymentInTransaction,
+  recordRefundInTransaction,
 } from '../../src/services/credit.service.js';
 
 /**
@@ -24,10 +23,22 @@ const created = {
   adminIds: [] as number[],
   boothIds: [] as number[],
   depositAccountIds: [] as number[],
+  depositImportIds: [] as number[],
+  bankDepositIds: [] as number[],
   chargeRequestIds: [] as number[],
   paymentIds: [] as number[],
   refundIds: [] as number[],
 };
+
+// 서비스는 트랜잭션을 직접 열지 않아요. DB 테스트에서는 호출자가 여는 것처럼 감싸서 불러요.
+const recordCharge = (input: Parameters<typeof recordChargeInTransaction>[1]) =>
+  withTransaction((connection) => recordChargeInTransaction(connection, input));
+const recordPayment = (input: Parameters<typeof recordPaymentInTransaction>[1]) =>
+  withTransaction((connection) => recordPaymentInTransaction(connection, input));
+const recordRefund = (input: Parameters<typeof recordRefundInTransaction>[1]) =>
+  withTransaction((connection) => recordRefundInTransaction(connection, input));
+const recordAdjustment = (input: Parameters<typeof recordAdjustmentInTransaction>[1]) =>
+  withTransaction((connection) => recordAdjustmentInTransaction(connection, input));
 
 let boothId: number;
 let depositAccountId: number;
@@ -67,6 +78,31 @@ async function createUser(creditBalance: number): Promise<number> {
   return id;
 }
 
+/** 승인된 충전 요청에 연결할 은행 입금 한 건을 만들어요. (규칙 19 · 20) */
+async function createBankDeposit(amount: number): Promise<number> {
+  const adminId = await createAdmin();
+  const importId = await insert('deposit_imports', {
+    deposit_account_id: depositAccountId,
+    original_filename: `${unique('deposit')}.csv`,
+    file_size_bytes: 100,
+    file_sha256: 'b'.repeat(64),
+    uploaded_by_admin_id: adminId,
+  });
+  created.depositImportIds.push(importId);
+
+  const id = await insert('bank_deposits', {
+    deposit_import_id: importId,
+    csv_line_no: 2,
+    deposit_account_id: depositAccountId,
+    deposited_at: new Date('2027-11-20T01:00:00.000Z'),
+    depositor_name: '테스트 회원',
+    depositor_name_normalized: '테스트회원',
+    amount,
+  });
+  created.bankDepositIds.push(id);
+  return id;
+}
+
 async function createChargeRequest(
   userId: number,
   amount: number,
@@ -81,6 +117,8 @@ async function createChargeRequest(
     depositor_name: '테스트 회원',
     depositor_name_normalized: '테스트회원',
     approved_at: status === 'approved' ? new Date('2027-11-20T01:01:00.000Z') : null,
+    // 규칙 19 · 20: approved 는 입금과 연결되고 입금 금액 = 요청 금액이에요.
+    bank_deposit_id: status === 'approved' ? await createBankDeposit(amount) : null,
   });
   created.chargeRequestIds.push(id);
   return id;
@@ -144,6 +182,7 @@ async function ledgerOf(userId: number): Promise<LedgerRow[]> {
 interface IssueRow extends RowDataPacket {
   issue_type: string;
   user_id: number | null;
+  charge_request_id: number | null;
 }
 
 /** queries/<file> 의 대사 쿼리를 그대로 돌려요. (정상이면 0행) */
@@ -192,6 +231,10 @@ afterAll(async () => {
   ]);
   await getPool().query('DELETE FROM users WHERE id IN (?)', [ids(created.userIds)]);
   await getPool().query('DELETE FROM booths WHERE id IN (?)', [ids(created.boothIds)]);
+  await getPool().query('DELETE FROM bank_deposits WHERE id IN (?)', [ids(created.bankDepositIds)]);
+  await getPool().query('DELETE FROM deposit_imports WHERE id IN (?)', [
+    ids(created.depositImportIds),
+  ]);
   await getPool().query('DELETE FROM deposit_accounts WHERE id IN (?)', [
     ids(created.depositAccountIds),
   ]);
@@ -256,6 +299,7 @@ describe('SRV-44 충전 · 결제 · 환불 원장 (DB)', () => {
       '01_credit_ledger_balance_check.sql',
       '02_credit_ledger_missing_entries.sql',
       '03_credit_ledger_duplicate_and_amount_check.sql',
+      '08_charge_request_check.sql',
     ]) {
       const rows = await runQueryFile(file);
       const mine = rows.filter((row) => Number(row.user_id) === userId);
@@ -307,6 +351,56 @@ describe('SRV-44 충전 · 결제 · 환불 원장 (DB)', () => {
     expect(await balanceOf(userId)).toBe(10000);
   });
 
+  it('승인됐지만 은행 입금이 연결되지 않은 요청은 409 이고 원장을 남기지 않는다 (규칙 19)', async () => {
+    const userId = await createUser(0);
+    const chargeRequestId = await createChargeRequest(userId, 10000);
+    await getPool().execute('UPDATE charge_requests SET bank_deposit_id = NULL WHERE id = ?', [
+      chargeRequestId,
+    ]);
+
+    await expect(recordCharge({ userId, chargeRequestId })).rejects.toMatchObject({
+      status: 409,
+      code: 'CONFLICT',
+    });
+
+    expect(await ledgerOf(userId)).toEqual([]);
+    expect(await balanceOf(userId)).toBe(0);
+
+    // 대사 08 이 이 요청을 APPROVED_WITHOUT_DEPOSIT 으로 잡아요. (원장 함수가 먼저 막아 둠)
+    const issues = await runQueryFile('08_charge_request_check.sql');
+    expect(
+      issues
+        .filter((issue) => Number(issue.charge_request_id) === chargeRequestId)
+        .map((issue) => issue.issue_type),
+    ).toContain('APPROVED_WITHOUT_DEPOSIT');
+  });
+
+  it('연결된 입금 금액이 요청 금액과 다르면 409 이고 원장을 남기지 않는다 (규칙 20)', async () => {
+    const userId = await createUser(0);
+    const chargeRequestId = await createChargeRequest(userId, 10000);
+    await getPool().execute(
+      `UPDATE bank_deposits bd
+         JOIN charge_requests cr ON cr.bank_deposit_id = bd.id
+          SET bd.amount = 9000
+        WHERE cr.id = ?`,
+      [chargeRequestId],
+    );
+
+    await expect(recordCharge({ userId, chargeRequestId })).rejects.toMatchObject({
+      status: 409,
+      code: 'CONFLICT',
+    });
+
+    expect(await ledgerOf(userId)).toEqual([]);
+
+    const issues = await runQueryFile('08_charge_request_check.sql');
+    expect(
+      issues
+        .filter((issue) => Number(issue.charge_request_id) === chargeRequestId)
+        .map((issue) => issue.issue_type),
+    ).toContain('DEPOSIT_AMOUNT_MISMATCH');
+  });
+
   it('승인 전 충전 요청은 409 CONFLICT 로 막는다', async () => {
     const userId = await createUser(0);
     const chargeRequestId = await createChargeRequest(userId, 10000, 'pending');
@@ -318,6 +412,19 @@ describe('SRV-44 충전 · 결제 · 환불 원장 (DB)', () => {
 
     expect(await ledgerOf(userId)).toEqual([]);
     expect(await balanceOf(userId)).toBe(0);
+  });
+
+  it('완료되지 않은 결제(이미 환불됨)는 409 CONFLICT 로 막는다 (규칙 13)', async () => {
+    const userId = await createUser(5000);
+    const paymentId = await createPayment(userId, 2000, 'refunded');
+
+    await expect(recordPayment({ userId, paymentId })).rejects.toMatchObject({
+      status: 409,
+      code: 'CONFLICT',
+    });
+
+    expect(await ledgerOf(userId)).toEqual([]);
+    expect(await balanceOf(userId)).toBe(5000);
   });
 
   it('같은 결제를 두 번 차감하면 두 번째는 409 이고 잔액은 한 번만 줄어든다', async () => {

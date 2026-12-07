@@ -76,6 +76,10 @@ export interface LockedChargeRequest {
   status: 'pending' | 'approved' | 'rejected' | 'needs_review';
   amount: number;
   approvedAt: Date | null;
+  /** 연결된 은행 입금 내역 (규칙 19: approved 는 입금이 있어야 함) */
+  bankDepositId: number | null;
+  /** 연결된 은행 입금의 금액 (규칙 20: 입금 금액 = 요청 금액) */
+  bankDepositAmount: number | null;
 }
 
 interface ChargeRequestRow extends RowDataPacket {
@@ -84,10 +88,12 @@ interface ChargeRequestRow extends RowDataPacket {
   status: LockedChargeRequest['status'];
   amount: string | number;
   approved_at: Date | null;
+  bank_deposit_id: number | null;
+  bank_deposit_amount: string | number | null;
 }
 
 /**
- * 충전 요청을 잠그고 상태 · 금액을 읽어요. (원장을 남기기 전에 승인 여부를 확인하려고)
+ * 충전 요청을 잠그고 상태 · 금액 · 연결된 입금을 읽어요. (원장을 남기기 전에 승인 여부를 확인하려고)
  * 전체 충전 기능(SRV-45 등)이 생기면 그쪽 저장소로 옮겨도 돼요. 지금은 원장 검증에 필요한 것만 읽어요.
  */
 export async function lockChargeRequest(
@@ -95,9 +101,11 @@ export async function lockChargeRequest(
   chargeRequestId: number,
 ): Promise<LockedChargeRequest | null> {
   const [rows] = await connection.execute<ChargeRequestRow[]>(
-    `SELECT id, user_id, status, amount, approved_at
-     FROM charge_requests
-     WHERE id = ? AND deleted_at IS NULL
+    `SELECT cr.id, cr.user_id, cr.status, cr.amount, cr.approved_at,
+            cr.bank_deposit_id, bd.amount AS bank_deposit_amount
+     FROM charge_requests cr
+     LEFT JOIN bank_deposits bd ON bd.id = cr.bank_deposit_id AND bd.deleted_at IS NULL
+     WHERE cr.id = ? AND cr.deleted_at IS NULL
      LIMIT 1
      FOR UPDATE`,
     [chargeRequestId],
@@ -115,6 +123,8 @@ export async function lockChargeRequest(
     status: row.status,
     amount: Number(row.amount),
     approvedAt: row.approved_at,
+    bankDepositId: row.bank_deposit_id,
+    bankDepositAmount: row.bank_deposit_amount === null ? null : Number(row.bank_deposit_amount),
   };
 }
 
