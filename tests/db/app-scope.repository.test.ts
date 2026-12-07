@@ -3,6 +3,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import { closePool, getPool } from '../../src/db/pool.js';
 import {
+  findBoothNamesByIds,
   findBoothsByClassIds,
   findCashierBoothIds,
 } from '../../src/repositories/app-scope.repository.js';
@@ -71,6 +72,40 @@ describe('app-scope repository (DB)', () => {
       }
       if (userId !== null) {
         await pool.execute('DELETE FROM users WHERE id = ?', [userId]);
+      }
+    }
+  });
+
+  it('부스 이름을 id 로 찾고, 삭제된 부스는 뺀다', async () => {
+    const pool = getPool();
+    const boothIds: number[] = [];
+
+    try {
+      const [classes] = await pool.query<IdRow[]>('SELECT id FROM classes ORDER BY id LIMIT 1');
+      const classId = classes[0].id;
+
+      for (const deleted of [false, true]) {
+        const [booth] = await pool.execute<ResultSetHeader>(
+          `INSERT INTO booths (class_id, name, open_time, close_time, booth_code, deleted_at)
+           VALUES (?, ?, '10:00:00', '15:00:00', ?, ?)`,
+          [
+            classId,
+            `이름 테스트 ${deleted ? '삭제' : '운영'}`,
+            String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0'),
+            deleted ? new Date() : null,
+          ],
+        );
+        boothIds.push(booth.insertId);
+      }
+      const [liveBoothId, deletedBoothId] = boothIds;
+
+      expect(await findBoothNamesByIds([liveBoothId, deletedBoothId])).toEqual([
+        { boothId: liveBoothId, name: '이름 테스트 운영' },
+      ]);
+      expect(await findBoothNamesByIds([])).toEqual([]);
+    } finally {
+      for (const boothId of boothIds) {
+        await pool.execute('DELETE FROM booths WHERE id = ?', [boothId]);
       }
     }
   });

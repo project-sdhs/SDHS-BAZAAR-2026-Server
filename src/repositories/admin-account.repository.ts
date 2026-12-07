@@ -1,4 +1,5 @@
 import type { RowDataPacket } from 'mysql2';
+import type { PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
 import type { AdminAccount, AdminRole } from '../models/admin-account.model.js';
@@ -75,4 +76,30 @@ export async function findByEmail(email: string): Promise<AdminAccount | null> {
   );
 
   return rows.length > 0 ? toAdminAccount(rows[0]) : null;
+}
+
+/**
+ * 이 앱 회원과 연결된 반장 웹 계정을 꺼요. (SRV-19 계정 삭제)
+ *
+ * 반장의 웹 계정은 앱 회원(users)과 연결돼 있어요. (DB-07) 앱 계정을 지우면 웹 로그인이
+ * 가리킬 회원이 없어지므로 탈퇴와 같은 트랜잭션에서 disabled_at 을 채워요. (행을 지우지 않음)
+ * 선생님 계정은 앱 계정 삭제로 끄지 않아요. (끄는 건 class_leader 계정만)
+ *
+ * connection 을 넘기면 그 트랜잭션에서 실행해요.
+ */
+export async function disableClassLeaderByUserId(
+  userId: number,
+  connection?: PoolConnection,
+): Promise<void> {
+  const executor = connection ?? getPool();
+
+  await executor.execute(
+    `UPDATE admin_accounts
+     SET disabled_at = CURRENT_TIMESTAMP(3)
+     WHERE user_id = ?
+       AND role = 'class_leader'
+       AND disabled_at IS NULL
+       AND deleted_at IS NULL`,
+    [userId],
+  );
 }
