@@ -55,6 +55,8 @@ export type BoothStaffRole = 'class_leader' | 'cashier';
 export interface BoothStaff {
   name: string;
   role: BoothStaffRole;
+  /** 운영진이 속한 반. 예: `2학년 3반`. 반이 없는 특별 부스 · 캐셔는 null 이에요. */
+  className: string | null;
 }
 
 export interface BoothDetail {

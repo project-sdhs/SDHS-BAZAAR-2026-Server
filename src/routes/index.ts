@@ -13,5 +13,6 @@ router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 
 // 부스 상세 · 메뉴 (SRV-23)
-// `/booths/map` 같은 고정 경로 라우터(SRV-21 목록 · SRV-24 지도)는 `/:id` 보다 먼저 붙여야 해요.
+// `:id` 가 숫자가 아니면 상세 라우터가 `next('route')` 로 넘기므로, `/booths/map` 같은
+// 고정 경로 라우터(SRV-21 목록 · SRV-24 지도)를 먼저 붙이지 않아도 돼요.
 router.use('/booths', boothDetailRouter);

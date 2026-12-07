@@ -18,10 +18,13 @@ const detailRow = {
   category: '간식',
   type: 'normal',
   manual_status: 'open',
+  ordering_paused: 0,
   description: '신관 2층 복도에서 갓 구운 타코야끼를 팔아요.',
   image_url: '/files/booths/23/cover-8f3a1c.webp',
   open_time: '10:00',
   close_time: '15:00',
+  open_time_seconds: '10:00:00',
+  close_time_seconds: '15:00:00',
   min_price: '200',
   menu_count: 5,
   floor_id: 12,
@@ -33,8 +36,16 @@ const detailRow = {
   location_y: 0.31,
 };
 
-const leaderRow = { user_id: 1042, name: '이재원', role: 'class_leader' };
-const cashierRow = { user_id: 1045, name: '박도현', role: 'cashier' };
+const leaderRow = {
+  user_id: 1042,
+  name: '이재원',
+  role: 'class_leader',
+  class_name: '2학년 3반',
+};
+const cashierRow = { user_id: 1045, name: '박도현', role: 'cashier', class_name: null };
+
+/** 운영 시간(10:00~15:00) 안의 시각 (한국 시간 12:00) */
+const NOON = new Date('2026-12-07T03:00:00.000Z');
 
 describe('부스 상세 저장소 변환', () => {
   beforeEach(() => {
@@ -46,7 +57,7 @@ describe('부스 상세 저장소 변환', () => {
       .mockResolvedValueOnce([[{ ...detailRow }], []])
       .mockResolvedValueOnce([[leaderRow, cashierRow], []]);
 
-    expect(await findDetailById(23)).toEqual({
+    expect(await findDetailById(23, NOON)).toEqual({
       id: 23,
       name: '2-3 타코야끼',
       class: { id: 8, grade: 2, classNo: 3, name: '2학년 3반' },
@@ -69,10 +80,46 @@ describe('부스 상세 저장소 변환', () => {
       imageUrl: '/files/booths/23/cover-8f3a1c.webp',
       description: '신관 2층 복도에서 갓 구운 타코야끼를 팔아요.',
       staff: [
-        { name: '이재원', role: 'class_leader' },
-        { name: '박도현', role: 'cashier' },
+        { name: '이재원', role: 'class_leader', className: '2학년 3반' },
+        { name: '박도현', role: 'cashier', className: null },
       ],
     });
+  });
+
+  it('운영 시간 밖이면 manual_status 가 open 이어도 preparing · closed 로 계산한다', async () => {
+    // 한국 시간 09:00 — 10:00 에 여는 부스
+    fakePool.execute
+      .mockResolvedValueOnce([[{ ...detailRow }], []])
+      .mockResolvedValueOnce([[], []]);
+    expect((await findDetailById(23, new Date('2026-12-07T00:00:00.000Z')))?.status).toBe(
+      'preparing',
+    );
+
+    // 한국 시간 15:00 이후 — 15:00 에 닫는 부스
+    fakePool.execute
+      .mockResolvedValueOnce([[{ ...detailRow }], []])
+      .mockResolvedValueOnce([[], []]);
+    expect((await findDetailById(23, new Date('2026-12-07T07:00:00.000Z')))?.status).toBe('closed');
+  });
+
+  it('손으로 준비 중 · 마감한 부스는 운영 시간과 관계없이 그 상태다', async () => {
+    fakePool.execute
+      .mockResolvedValueOnce([[{ ...detailRow, manual_status: 'preparing' }], []])
+      .mockResolvedValueOnce([[], []]);
+    expect((await findDetailById(23, NOON))?.status).toBe('preparing');
+
+    fakePool.execute
+      .mockResolvedValueOnce([[{ ...detailRow, manual_status: 'closed' }], []])
+      .mockResolvedValueOnce([[], []]);
+    expect((await findDetailById(23, NOON))?.status).toBe('closed');
+  });
+
+  it('주문 일시 정지여도 운영 시간 안이면 open 이다', async () => {
+    fakePool.execute
+      .mockResolvedValueOnce([[{ ...detailRow, ordering_paused: 1 }], []])
+      .mockResolvedValueOnce([[], []]);
+
+    expect((await findDetailById(23, NOON))?.status).toBe('open');
   });
 
   it('반이 없는 특별 부스는 class 를 null 로 두고, 캐셔만 운영진으로 담는다', async () => {
@@ -99,10 +146,10 @@ describe('부스 상세 저장소 변환', () => {
       ])
       .mockResolvedValueOnce([[cashierRow], []]);
 
-    const booth = await findDetailById(41);
+    const booth = await findDetailById(41, NOON);
 
     expect(booth).toMatchObject({ class: null, location: null, type: 'special', minPrice: null });
-    expect(booth?.staff).toEqual([{ name: '박도현', role: 'cashier' }]);
+    expect(booth?.staff).toEqual([{ name: '박도현', role: 'cashier', className: null }]);
   });
 
   it('구역(zone)이 없으면 위치 이름은 층 이름만 쓴다', async () => {
@@ -110,7 +157,7 @@ describe('부스 상세 저장소 변환', () => {
       .mockResolvedValueOnce([[{ ...detailRow, zone_name: null }], []])
       .mockResolvedValueOnce([[], []]);
 
-    const booth = await findDetailById(23);
+    const booth = await findDetailById(23, NOON);
 
     expect(booth?.location).toMatchObject({ zone: null, label: '신관 2층' });
   });
@@ -118,20 +165,23 @@ describe('부스 상세 저장소 변환', () => {
   it('반장이 캐셔로도 지정돼 있으면 반장 하나만 남긴다', async () => {
     fakePool.execute
       .mockResolvedValueOnce([[{ ...detailRow }], []])
-      .mockResolvedValueOnce([[cashierRow, leaderRow, { ...leaderRow, role: 'cashier' }], []]);
+      .mockResolvedValueOnce([
+        [cashierRow, leaderRow, { ...leaderRow, role: 'cashier', class_name: null }],
+        [],
+      ]);
 
-    const booth = await findDetailById(23);
+    const booth = await findDetailById(23, NOON);
 
     expect(booth?.staff).toEqual([
-      { name: '이재원', role: 'class_leader' },
-      { name: '박도현', role: 'cashier' },
+      { name: '이재원', role: 'class_leader', className: '2학년 3반' },
+      { name: '박도현', role: 'cashier', className: null },
     ]);
   });
 
   it('없는 부스면 null 이고 운영진은 조회하지 않는다', async () => {
     fakePool.execute.mockResolvedValueOnce([[], []]);
 
-    expect(await findDetailById(999)).toBeNull();
+    expect(await findDetailById(999, NOON)).toBeNull();
     expect(fakePool.execute).toHaveBeenCalledTimes(1);
   });
 

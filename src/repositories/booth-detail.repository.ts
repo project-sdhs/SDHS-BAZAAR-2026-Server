@@ -11,6 +11,7 @@ import type {
   BoothStatus,
   BoothType,
 } from '../models/booth-detail.model.js';
+import { computeBoothStatus } from '../services/booth-operation.service.js';
 
 /**
  * SRV-23: 부스 상세 · 메뉴 조회 저장소.
@@ -29,10 +30,13 @@ interface BoothDetailRow extends RowDataPacket {
   category: string;
   type: BoothType;
   manual_status: BoothStatus;
+  ordering_paused: number;
   description: string;
   image_url: string | null;
   open_time: string;
   close_time: string;
+  open_time_seconds: string;
+  close_time_seconds: string;
   min_price: number | string | null;
   menu_count: number;
   floor_id: number | null;
@@ -48,6 +52,7 @@ interface BoothStaffRow extends RowDataPacket {
   user_id: number;
   name: string;
   role: BoothStaffRole;
+  class_name: string | null;
 }
 
 interface BoothMenuRow extends RowDataPacket {
@@ -75,10 +80,13 @@ const SELECT_DETAIL = `
     b.category,
     b.type,
     b.manual_status,
+    b.ordering_paused,
     b.description,
     b.image_url,
     TIME_FORMAT(b.open_time, '%H:%i') AS open_time,
     TIME_FORMAT(b.close_time, '%H:%i') AS close_time,
+    TIME_FORMAT(b.open_time, '%H:%i:%s') AS open_time_seconds,
+    TIME_FORMAT(b.close_time, '%H:%i:%s') AS close_time_seconds,
     b.min_price,
     b.menu_count,
     f.id AS floor_id,
@@ -108,12 +116,14 @@ const SELECT_STAFF = `
   SELECT
     u.id AS user_id,
     COALESCE(u.name, sm.name) AS name,
-    'class_leader' AS role
+    'class_leader' AS role,
+    CONCAT(c.grade, '학년 ', c.class_no, '반') AS class_name
   FROM school_members sm
   JOIN users u
     ON u.school_member_id = sm.id AND u.deleted_at IS NULL
-  WHERE ? IS NOT NULL
-    AND sm.class_id = ?
+  JOIN classes c
+    ON c.id = sm.class_id AND c.deleted_at IS NULL
+  WHERE sm.class_id = ?
     AND sm.is_class_leader = TRUE
     AND sm.deleted_at IS NULL
     AND COALESCE(u.name, sm.name) IS NOT NULL
@@ -121,12 +131,15 @@ const SELECT_STAFF = `
   SELECT
     u.id AS user_id,
     COALESCE(u.name, sm.name) AS name,
-    'cashier' AS role
+    'cashier' AS role,
+    CONCAT(cc.grade, '학년 ', cc.class_no, '반') AS class_name
   FROM booth_cashiers bc
   JOIN users u
     ON u.id = bc.user_id AND u.deleted_at IS NULL
   LEFT JOIN school_members sm
     ON sm.id = u.school_member_id AND sm.deleted_at IS NULL
+  LEFT JOIN classes cc
+    ON cc.id = sm.class_id AND cc.deleted_at IS NULL
   WHERE bc.booth_id = ?
     AND bc.deleted_at IS NULL
     AND COALESCE(u.name, sm.name) IS NOT NULL
@@ -171,14 +184,25 @@ function toBoothLocation(row: BoothDetailRow): BoothLocation | null {
   };
 }
 
-function toBoothDetail(row: BoothDetailRow, staff: BoothStaff[]): BoothDetail {
+function toBoothDetail(row: BoothDetailRow, staff: BoothStaff[], now: Date): BoothDetail {
   return {
     id: row.id,
     name: row.name,
     class: toBoothClass(row),
     category: row.category,
     type: row.type,
-    status: row.manual_status,
+    status: computeBoothStatus(
+      {
+        id: row.id,
+        name: row.name,
+        manualStatus: row.manual_status,
+        orderingPaused: row.ordering_paused === 1,
+        pausedAt: null,
+        openTime: row.open_time_seconds,
+        closeTime: row.close_time_seconds,
+      },
+      now,
+    ),
     location: toBoothLocation(row),
     openTime: row.open_time,
     closeTime: row.close_time,
@@ -211,21 +235,23 @@ function toStaff(rows: BoothStaffRow[]): BoothStaff[] {
         a.name.localeCompare(b.name, 'ko') ||
         a.user_id - b.user_id,
     )
-    .map((row) => ({ name: row.name, role: row.role }));
+    .map((row) => ({ name: row.name, role: row.role, className: row.class_name }));
 }
 
 async function findStaff(boothId: number, classId: number | null): Promise<BoothStaff[]> {
-  const [rows] = await getPool().execute<BoothStaffRow[]>(SELECT_STAFF, [
-    classId,
-    classId,
-    boothId,
-  ]);
+  const [rows] = await getPool().execute<BoothStaffRow[]>(SELECT_STAFF, [classId, boothId]);
 
   return toStaff(rows);
 }
 
-/** 앱에 보여 줄 부스 상세. 숨김 · 삭제 · 없는 부스면 null 이에요. */
-export async function findDetailById(boothId: number): Promise<BoothDetail | null> {
+/**
+ * 앱에 보여 줄 부스 상세. 숨김 · 삭제 · 없는 부스면 null 이에요.
+ * `now` 는 운영 상태(status)를 계산할 시각이에요. (기본: 지금)
+ */
+export async function findDetailById(
+  boothId: number,
+  now: Date = new Date(),
+): Promise<BoothDetail | null> {
   const [rows] = await getPool().execute<BoothDetailRow[]>(
     `${SELECT_DETAIL}
      WHERE b.id = ?
@@ -240,7 +266,7 @@ export async function findDetailById(boothId: number): Promise<BoothDetail | nul
     return null;
   }
 
-  return toBoothDetail(row, await findStaff(row.id, row.class_id));
+  return toBoothDetail(row, await findStaff(row.id, row.class_id), now);
 }
 
 /** 앱에 공개하는 부스인지 확인해 그 id 를 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요. */

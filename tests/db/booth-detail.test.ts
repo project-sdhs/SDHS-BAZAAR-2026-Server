@@ -17,6 +17,9 @@ interface ClassRow extends IdRow {
   class_no: number;
 }
 
+/** 운영 시간(10:00~15:00) 안의 시각 — 한국 시간 12:00. 상태 계산을 실행 시각과 무관하게 확인해요. */
+const NOON = new Date('2026-12-07T03:00:00.000Z');
+
 describe('부스 상세 · 메뉴 저장소 (DB)', () => {
   afterAll(async () => {
     await closePool();
@@ -83,13 +86,14 @@ describe('부스 상세 · 메뉴 저장소 (DB)', () => {
         [boothId, boothId, boothId],
       );
 
-      const detail = await findDetailById(boothId);
+      const detail = await findDetailById(boothId, NOON);
       expect(detail).toMatchObject({
         id: boothId,
         name: '상세 테스트 부스',
         class: { id: classId, grade, classNo, name: `${grade}학년 ${classNo}반` },
         category: '간식',
         type: 'normal',
+        // 운영 시간(10:00~15:00) 안이라 open 이에요.
         status: 'open',
         location: null,
         openTime: '10:00',
@@ -100,9 +104,22 @@ describe('부스 상세 · 메뉴 저장소 (DB)', () => {
         description: '상세 테스트 소개',
       });
       expect(detail?.staff).toEqual([
-        { name: '상세 반장', role: 'class_leader' },
-        { name: '상세 캐셔', role: 'cashier' },
+        // 반장은 부스의 반, 반이 없는 캐셔는 null 이에요.
+        { name: '상세 반장', role: 'class_leader', className: `${grade}학년 ${classNo}반` },
+        { name: '상세 캐셔', role: 'cashier', className: null },
       ]);
+
+      // 운영 시작 전이면 manual_status 가 open 이어도 preparing 이에요. (기준 시각 12:00)
+      await pool.execute("UPDATE booths SET open_time = '13:00:00' WHERE id = ?", [boothId]);
+      expect((await findDetailById(boothId, NOON))?.status).toBe('preparing');
+
+      // 손으로 마감하면 운영 시간과 관계없이 closed 예요.
+      await pool.execute(
+        "UPDATE booths SET manual_status = 'closed', open_time = '10:00:00' WHERE id = ?",
+        [boothId],
+      );
+      expect((await findDetailById(boothId, NOON))?.status).toBe('closed');
+      await pool.execute("UPDATE booths SET manual_status = 'open' WHERE id = ?", [boothId]);
 
       expect(await findVisibleBoothId(boothId)).toBe(boothId);
 
@@ -145,7 +162,7 @@ describe('부스 상세 · 메뉴 저장소 (DB)', () => {
 
       // 숨긴 부스는 상세 · 메뉴 모두 공개하지 않아요.
       await pool.execute('UPDATE booths SET hidden = TRUE WHERE id = ?', [boothId]);
-      expect(await findDetailById(boothId)).toBeNull();
+      expect(await findDetailById(boothId, NOON)).toBeNull();
       expect(await findVisibleBoothId(boothId)).toBeNull();
 
       // 삭제한 부스도 마찬가지예요.
@@ -153,11 +170,11 @@ describe('부스 상세 · 메뉴 저장소 (DB)', () => {
         'UPDATE booths SET hidden = FALSE, deleted_at = CURRENT_TIMESTAMP(3) WHERE id = ?',
         [boothId],
       );
-      expect(await findDetailById(boothId)).toBeNull();
+      expect(await findDetailById(boothId, NOON)).toBeNull();
       expect(await findVisibleBoothId(boothId)).toBeNull();
 
       // 없는 부스
-      expect(await findDetailById(999999)).toBeNull();
+      expect(await findDetailById(999999, NOON)).toBeNull();
       expect(await findMenus(999999)).toEqual([]);
     } finally {
       if (boothId !== null) {

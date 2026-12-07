@@ -1,10 +1,14 @@
+import express from 'express';
 import { SignJWT } from 'jose';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.js';
+import { errorHandler } from '../src/middlewares/error-handler.js';
+import { notFound } from '../src/middlewares/not-found.js';
 import type { BoothDetail, BoothMenu } from '../src/models/booth-detail.model.js';
 import type { User } from '../src/models/user.model.js';
+import { boothDetailRouter } from '../src/routes/booth-detail.routes.js';
 
 // CI 에는 MySQL 이 없어서 부스 저장소 · 회원 저장소(app-auth) · 공개 설정을 가짜로 바꿔요.
 const fakeBoothDetail = vi.hoisted(() => ({
@@ -70,8 +74,8 @@ function boothDetail(overrides: Partial<BoothDetail> = {}): BoothDetail {
     imageUrl: '/files/booths/23/cover-8f3a1c.webp',
     description: '신관 2층 복도에서 갓 구운 **타코야끼**를 팔아요.',
     staff: [
-      { name: '이재원', role: 'class_leader' },
-      { name: '박도현', role: 'cashier' },
+      { name: '이재원', role: 'class_leader', className: '2학년 3반' },
+      { name: '박도현', role: 'cashier', className: null },
     ],
     ...overrides,
   };
@@ -177,6 +181,45 @@ describe('GET /booths/{id}', () => {
       expect(fakeBoothDetail.findDetailById).not.toHaveBeenCalled();
     },
   );
+
+  it('숫자가 아닌 id 는 다음 라우터로 넘겨서, 뒤에 붙은 고정 경로 라우터가 처리한다', async () => {
+    const fixedPathRouter = express.Router();
+    fixedPathRouter.get('/featured', (_req, res) => {
+      res.json({ items: [] });
+    });
+
+    const layered = express();
+    layered.use('/booths', boothDetailRouter);
+    layered.use('/booths', fixedPathRouter);
+    layered.use(notFound);
+    layered.use(errorHandler);
+
+    const res = await request(layered)
+      .get('/booths/featured')
+      .set('Authorization', `Bearer ${await signToken()}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ items: [] });
+    // 부스 상세로는 가지 않아요.
+    expect(fakeBoothDetail.findDetailById).not.toHaveBeenCalled();
+  });
+
+  it('숫자가 아닌 id 를 받는 라우터가 뒤에 없으면 공통 404 NOT_FOUND', async () => {
+    const res = await request(app)
+      .get('/booths/map')
+      .set('Authorization', `Bearer ${await signToken()}`);
+
+    expect(res.status).toBe(404);
+    expect(res.body).toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('토큰이 없으면 숫자가 아닌 id 도 401 UNAUTHORIZED', async () => {
+    const res = await request(app).get('/booths/abc');
+
+    expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(fakeBoothDetail.findDetailById).not.toHaveBeenCalled();
+  });
 
   it('앱이 공개되지 않았으면 503 APP_NOT_OPEN', async () => {
     fakePublicSettings.getPublicSettings.mockResolvedValue({ appOpen: false });
