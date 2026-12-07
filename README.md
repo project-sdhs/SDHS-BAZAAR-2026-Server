@@ -108,6 +108,22 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - 로그인 · 갱신에는 SRV-12 의 `login` 횟수 제한(IP 기준 1분 300번)을 걸어요.
 - `.env` 에 `GOOGLE_CLIENT_IDS` · `APPLE_CLIENT_IDS`(쉼표 구분 audience) 와 `KAKAO_APP_ID` 를 적어야 각 provider 로그인이 동작해요. 카카오는 Access 토큰 정보 API(`/v1/user/access_token_info`)의 `app_id` 가 우리 앱 ID 와 같을 때만 통과시켜요.
 
+### 내 정보 · 계정 삭제 (SRV-19)
+
+앱 로그인이 필요한 두 API예요. 라우트에 `requireAppAuth` 를 먼저 붙여서 토큰이 없거나 위조면 `401 UNAUTHORIZED`, 만료면 `401 TOKEN_EXPIRED` 예요.
+
+- `GET /users/me` — 내 정보를 돌려줘요. 응답은 `POST /auth/social` 의 `user` 와 **같은 모양**이라, 두 곳 모두 `buildAppUser()` 로 만들어요. (`id`, `name`, `email`, `provider`, `accountType`, `schoolAccount`, `studentNo`, `depositCode`, `class`, `role`, `teacherClasses`, `assigned`, `verified`, `verifiedAt`, `operatingBooths`)
+- `DELETE /users/me` — 내 계정을 탈퇴 처리해요. 응답은 `{ "deletedAt": "2026-10-24T06:10:00.000Z", "forfeitedCredit": 3000 }` 이에요.
+  - 본문은 없어도 되고, `{ "reason": "…" }`(200자까지)를 보내면 관리 기록(`audit_logs.reason`)에 남겨요. 틀리면 `400 VALIDATION_FAILED` 예요.
+  - 한 트랜잭션에서 회원 행을 잠그고 → 지울 수 없는 상태인지 확인하고 → 반장 · 캐셔 · 반장 웹 계정 권한을 끄고 → `users.deleted_at` 을 채우고 이름 · 이메일만 지워요. (`DB-04 탈퇴 익명화` · ERD 규칙 43)
+  - 입금 코드(`deposit_code`)는 발급한 코드를 바꾸지 않는다는 규칙대로 **남겨요**. 구성원 연결 · 확인 기록 · 마지막 로그인 시각 · 도메인도 그대로 두고, 이름 · 이메일 두 칸만 비워요.
+  - 탈퇴를 막지 않고 같은 트랜잭션에서 권한을 꺼요. 반장 표시(`school_members.is_class_leader`)를 끄고, 반장 웹 계정(`admin_accounts.role = 'class_leader'`)을 비활성화하고, 캐셔 지정(`booth_cashiers`)을 소프트 삭제해요. 선생님 웹 계정은 끄지 않아요.
+  - 남은 Refresh 토큰은 `account_deleted` 로 모두 폐기하고, 푸시 기기 등록도 지워요. Access 토큰은 만료 전까지 서명이 유효해도 `app-auth` 가 탈퇴 회원을 `401` 로 막아요.
+  - 남은 크레딧은 **소멸**해요. `forfeitedCredit` 으로 돌려주고, `users.credit_balance` 는 대사 규칙(`queries/01`)대로 **그대로 둬요**. (원장 항목을 넣지 않아요 — 0 으로 만들면 원장 합계와 어긋나 대사 검사가 실패해요)
+  - `409 CONFLICT`: 처리 중(`pending` · `needs_review`)인 충전 요청이 있거나 이미 탈퇴한 계정이면 탈퇴할 수 없어요. (같은 계정의 탈퇴 요청이 겹쳐도 회원 행 잠금으로 한 번만 처리돼요)
+  - 학생의 `depositCode` 는 학번이에요. (`users.deposit_code` 는 비어 있고, `buildAppUser()` 가 명부 학번으로 계산해요. 방문객은 첫 충전 때 SRV-26 이 발급한 V 코드)
+  - 같은 트랜잭션에 관리 기록 `user.delete`(누가 · 전후 값 · 사유 · 요청 ID)를 남겨요. (SRV-14)
+
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
 ## 폴더 구조

@@ -197,3 +197,69 @@ export async function linkSchoolMember(
     [schoolMemberId, id],
   );
 }
+
+interface DeletedAtRow extends RowDataPacket {
+  deleted_at: Date;
+}
+
+/**
+ * id 로 회원 행을 잠그고 읽어요. 탈퇴한 회원도 돌려줘요. (SRV-19 계정 삭제)
+ *
+ * connection 을 넘기면 그 트랜잭션에서 실행하고 그 행을 잠가요. (FOR UPDATE)
+ * → 같은 계정으로 탈퇴 요청이 동시에 와도 한 번만 처리되고, 두 번째는 탈퇴한 행을 보고 409 로 끝나요.
+ */
+export async function findByIdIncludingDeletedForUpdate(
+  id: number,
+  connection: PoolConnection,
+): Promise<User | null> {
+  const [rows] = await connection.execute<UserRow[]>(
+    `SELECT *
+     FROM users
+     WHERE id = ?
+     LIMIT 1
+     FOR UPDATE`,
+    [id],
+  );
+
+  return rows.length > 0 ? toUser(rows[0]) : null;
+}
+
+/**
+ * 회원을 탈퇴 처리하고 이름 · 이메일만 지워요. (DB-04 탈퇴 익명화 · ERD 규칙 43)
+ *
+ * - 입금 코드(deposit_code)는 "발급한 코드는 바꾸거나 지우지 않는다"라서 그대로 남겨요. (입금 내역 대조)
+ * - 구성원 연결 · 확인 기록 · 마지막 로그인 시각 · 도메인도 규칙대로 건드리지 않아요.
+ * - 남은 크레딧(credit_balance)은 대사 규칙(queries/01)대로 지우지 않아요.
+ *   "몰수된 크레딧은 원장 항목 없이 credit_balance 에 그대로 남아요" — 잔액을 0 으로 만들면
+ *   원장 합계와 어긋나 대사 검사가 실패해요.
+ *
+ * 돌려주는 값은 탈퇴 시각(ISO 8601). 이미 탈퇴한 회원이면 null 이에요.
+ */
+export async function anonymizeAndDelete(
+  id: number,
+  connection: PoolConnection,
+): Promise<string | null> {
+  const [result] = await connection.execute<ResultSetHeader>(
+    `UPDATE users
+     SET deleted_at = CURRENT_TIMESTAMP(3),
+         name = NULL,
+         email = NULL
+     WHERE id = ?
+       AND deleted_at IS NULL`,
+    [id],
+  );
+
+  if (result.affectedRows === 0) {
+    return null;
+  }
+
+  const [rows] = await connection.execute<DeletedAtRow[]>(
+    `SELECT deleted_at
+     FROM users
+     WHERE id = ?
+     LIMIT 1`,
+    [id],
+  );
+
+  return rows.length > 0 ? rows[0].deleted_at.toISOString() : null;
+}
