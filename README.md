@@ -87,7 +87,11 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ### 메뉴판 기기 인증
 
-메뉴판 기기 토큰은 `Authorization: Bearer <token>` 으로 보내요. SRV-07의 `boardDeviceAuth` 미들웨어는 토큰 원문을 저장하지 않고 SHA-256 해시로 `board_devices` 를 조회해요. 새 기기가 연결돼 이전 연결이 폐기되면 예전 토큰은 `401 BOARD_REPLACED` 를 받아요. 유효한 요청의 `last_seen_at` 은 최대 60초에 한 번만 갱신해요.
+메뉴판 기기 토큰은 `Authorization: Board <token>` 으로 보내요 (공통 규칙 4). `Bearer` 는 앱 Access 토큰 자리라 받지 않아요. SRV-07의 `boardDeviceAuth` 미들웨어는 토큰 원문을 저장하지 않고 SHA-256 해시로 `board_devices` 를 조회해요. 통과하면 컨트롤러에서 `res.locals.boardDevice.id` · `res.locals.boardDevice.boothId` 를 써요 (타입 `BoardDeviceLocals`). 유효한 요청의 `last_seen_at` 은 최대 60초에 한 번만 갱신해요.
+
+- 기기 연결(`POST /boards/connect`)은 부스 코드로 부스를 찾은 뒤 `connectBoardDevice(boothId)`(`services/board-device.service.ts`)를 불러요. 한 트랜잭션에서 부스 행을 잠그고 → 그 부스의 살아 있는 기기를 폐기하고 → 새 기기를 넣은 뒤 토큰 원문을 한 번만 돌려줘요. 동시에 두 기기가 연결돼도 살아 있는 기기는 하나예요.
+- 폐기된 기기의 예전 토큰은 다음 요청부터 `401 BOARD_REPLACED` 를 받아요.
+- 이미 열려 있던 요청(`/boards/me/stream`)은 폐기되는 순간 서버가 응답을 끝내요. 스트림 쪽은 응답의 `close` 이벤트에서 구독 · 타이머를 정리하면 돼요.
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
