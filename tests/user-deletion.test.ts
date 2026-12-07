@@ -15,7 +15,9 @@ const fakeUsers = vi.hoisted(() => ({
 const fakeTokens = vi.hoisted(() => ({ revokeActiveByUserId: vi.fn() }));
 const fakePushTokens = vi.hoisted(() => ({ deleteByUserId: vi.fn() }));
 const fakeCharges = vi.hoisted(() => ({ findOpenByUserId: vi.fn() }));
-const fakeAdminAccounts = vi.hoisted(() => ({ findActiveByUserId: vi.fn() }));
+const fakeAdminAccounts = vi.hoisted(() => ({ disableClassLeaderByUserId: vi.fn() }));
+const fakeMembers = vi.hoisted(() => ({ clearClassLeader: vi.fn() }));
+const fakeCashiers = vi.hoisted(() => ({ deleteByUserId: vi.fn() }));
 const fakeAuditLogs = vi.hoisted(() => ({ insertAuditLog: vi.fn() }));
 const fakeScope = vi.hoisted(() => ({ computeAppScope: vi.fn() }));
 const fakeAppUser = vi.hoisted(() => ({ buildAppUser: vi.fn() }));
@@ -26,6 +28,8 @@ vi.mock('../src/repositories/refresh-token.repository.js', () => fakeTokens);
 vi.mock('../src/repositories/push-token.repository.js', () => fakePushTokens);
 vi.mock('../src/repositories/charge-request.repository.js', () => fakeCharges);
 vi.mock('../src/repositories/admin-account.repository.js', () => fakeAdminAccounts);
+vi.mock('../src/repositories/school-member.repository.js', () => fakeMembers);
+vi.mock('../src/repositories/booth-cashier.repository.js', () => fakeCashiers);
 vi.mock('../src/repositories/audit-log.repository.js', () => fakeAuditLogs);
 vi.mock('../src/services/app-scope.service.js', () => fakeScope);
 vi.mock('../src/services/app-user.service.js', () => fakeAppUser);
@@ -108,7 +112,9 @@ beforeEach(() => {
   fakeUsers.findByIdIncludingDeletedForUpdate.mockResolvedValue(user());
   fakeUsers.anonymizeAndDelete.mockResolvedValue('2026-10-24T06:10:00.000Z');
   fakeCharges.findOpenByUserId.mockResolvedValue(null);
-  fakeAdminAccounts.findActiveByUserId.mockResolvedValue(null);
+  fakeAdminAccounts.disableClassLeaderByUserId.mockResolvedValue(undefined);
+  fakeMembers.clearClassLeader.mockResolvedValue(undefined);
+  fakeCashiers.deleteByUserId.mockResolvedValue(undefined);
   fakeScope.computeAppScope.mockResolvedValue(scope());
   fakeAppUser.buildAppUser.mockResolvedValue(appUser());
 });
@@ -217,34 +223,32 @@ describe('deleteMe', () => {
     expect(fakeTokens.revokeActiveByUserId).not.toHaveBeenCalled();
   });
 
-  it('운영 중인 부스가 있으면 409 CONFLICT (반장 · 캐셔)', async () => {
+  it('반장 · 캐셔 · 백오피스 권한은 막지 않고 같은 트랜잭션에서 끈다 (ERD 규칙 43)', async () => {
     fakeScope.computeAppScope.mockResolvedValue(
       scope({
-        role: 'cashier',
-        operatingBooths: [{ boothId: 23, role: 'cashier' }],
+        role: 'class_leader',
+        operatingBooths: [{ boothId: 23, role: 'class_leader' }],
       }),
     );
 
-    const error = await expectConflict(deleteMe({ user: user() }));
-    expect(error.message).toContain('부스');
+    const result = await deleteMe({ user: user() });
 
-    expect(fakeUsers.anonymizeAndDelete).not.toHaveBeenCalled();
+    expect(result.forfeitedCredit).toBe(3000);
+
+    // 부스 · 백오피스 때문에 409 를 내지 않고, 권한을 끈 뒤 탈퇴해요.
+    expect(fakeMembers.clearClassLeader).toHaveBeenCalledWith(7, connection);
+    expect(fakeAdminAccounts.disableClassLeaderByUserId).toHaveBeenCalledWith(1042, connection);
+    expect(fakeCashiers.deleteByUserId).toHaveBeenCalledWith(1042, connection);
+    expect(fakeUsers.anonymizeAndDelete).toHaveBeenCalledWith(1042, connection);
   });
 
-  it('백오피스 계정이 연결돼 있으면 409 CONFLICT', async () => {
-    fakeAdminAccounts.findActiveByUserId.mockResolvedValue({
-      id: 7,
-      email: 'jaewon@sdh.hs.kr',
-      role: 'class_leader',
-      userId: 1042,
-      disabledAt: null,
-      deletedAt: null,
-    });
+  it('명부에 연결되지 않은 회원이면 구성원 반장 표시는 건드리지 않는다', async () => {
+    fakeUsers.findByIdIncludingDeletedForUpdate.mockResolvedValue(user({ schoolMemberId: null }));
 
-    const error = await expectConflict(deleteMe({ user: user() }));
-    expect(error.message).toContain('백오피스');
+    await deleteMe({ user: user() });
 
-    expect(fakeUsers.anonymizeAndDelete).not.toHaveBeenCalled();
+    expect(fakeMembers.clearClassLeader).not.toHaveBeenCalled();
+    expect(fakeCashiers.deleteByUserId).toHaveBeenCalledWith(1042, connection);
   });
 
   it('탈퇴 처리 중 행이 사라졌으면(경합) 409 CONFLICT 이고 로그인 수단을 끊지 않는다', async () => {

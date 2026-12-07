@@ -3,9 +3,11 @@ import type { AppUser, DeleteMeResult } from '../models/app-user.model.js';
 import type { User } from '../models/user.model.js';
 import * as adminAccountRepository from '../repositories/admin-account.repository.js';
 import * as auditLogRepository from '../repositories/audit-log.repository.js';
+import * as boothCashierRepository from '../repositories/booth-cashier.repository.js';
 import * as chargeRequestRepository from '../repositories/charge-request.repository.js';
 import * as pushTokenRepository from '../repositories/push-token.repository.js';
 import * as refreshTokenRepository from '../repositories/refresh-token.repository.js';
+import * as schoolMemberRepository from '../repositories/school-member.repository.js';
 import * as userRepository from '../repositories/user.repository.js';
 import { ConflictError } from '../utils/http-error.js';
 import { computeAppScope } from './app-scope.service.js';
@@ -37,10 +39,11 @@ export interface DeleteMeOptions {
  *
  * 한 트랜잭션에서
  * 1. 회원 행을 잠그고 (탈퇴 요청이 겹쳐도 한 번만)
- * 2. 지금 상태에서 지울 수 없는지 확인하고 (처리 중인 충전 · 운영 중인 부스 · 연결된 백오피스 계정)
- * 3. 탈퇴 처리 + 개인 정보 익명화 (users.deleted_at)
- * 4. 살아 있는 Refresh 토큰 폐기 (account_deleted) · 푸시 기기 등록 삭제
- * 5. 관리 기록(user.delete) 남기기
+ * 2. 지금 상태에서 지울 수 없는지 확인하고 (처리 중인 충전 요청 하나뿐 — ERD 규칙 43)
+ * 3. 반장 · 캐셔 · 백오피스 권한을 끄고 (부스 운영은 막지 않고 권한을 없애요)
+ * 4. 탈퇴 처리 + 이름 · 이메일만 지우기 (입금 코드는 대조를 위해 남겨요)
+ * 5. 살아 있는 Refresh 토큰 폐기 (account_deleted) · 푸시 기기 등록 삭제
+ * 6. 관리 기록(user.delete) 남기기
  *
  * 남은 크레딧은 소멸돼요. (forfeitedCredit 으로 돌려주고, credit_balance 는 대사 규칙대로 그대로 둬요)
  */
@@ -49,8 +52,7 @@ export async function deleteMe({
   reason,
   requestId,
 }: DeleteMeOptions): Promise<DeleteMeResult> {
-  // 역할 · 운영 부스는 앱이 보는 것과 같은 계산(computeAppScope)을 써요.
-  // 트랜잭션 밖에서 읽어요. (withTransaction 규칙: fn 안의 쿼리는 넘겨받은 connection 으로)
+  // 역할은 관리 기록(actor.role)과 같은 트랜잭션 계산에 써요.
   const scope = await computeAppScope(user);
 
   return withTransaction(async (connection) => {
@@ -60,7 +62,7 @@ export async function deleteMe({
       throw new ConflictError({ message: '이미 탈퇴한 계정이에요.' });
     }
 
-    // 2) 처리 중인 충전 요청 — 승인되면 지운 계정에 크레딧이 들어가요. (행을 잠가 승인과 겹치지 않게)
+    // 2) 처리 중인 충전 요청만 탈퇴를 막아요. (승인되면 지운 계정에 크레딧이 들어감 — 행을 잠가 승인과 겹치지 않게)
     const openCharge = await chargeRequestRepository.findOpenByUserId(user.id, connection);
     if (openCharge !== null) {
       throw new ConflictError({
@@ -68,22 +70,15 @@ export async function deleteMe({
       });
     }
 
-    // 3) 운영 중인 부스 — 반장 · 캐셔를 먼저 바꿔야 해요.
-    if (scope.operatingBooths.length > 0) {
-      throw new ConflictError({
-        message: '운영 중인 부스가 있어요. 반장 · 캐셔를 먼저 바꾼 뒤에 탈퇴할 수 있어요.',
-      });
+    // 3) 권한 끄기 — 부스 · 백오피스 때문에 탈퇴를 막지 않고, 같은 트랜잭션에서 정리해요.
+    //    반장 표시 → 그 반장의 웹 계정 → 캐셔 지정 순서로 정리해요. (선생님 웹 계정은 건드리지 않음)
+    if (locked.schoolMemberId !== null) {
+      await schoolMemberRepository.clearClassLeader(locked.schoolMemberId, connection);
     }
+    await adminAccountRepository.disableClassLeaderByUserId(user.id, connection);
+    await boothCashierRepository.deleteByUserId(user.id, connection);
 
-    // 4) 연결된 백오피스 계정 — 웹 로그인이 가리킬 회원이 없어져요.
-    const adminAccount = await adminAccountRepository.findActiveByUserId(user.id, connection);
-    if (adminAccount !== null) {
-      throw new ConflictError({
-        message: '백오피스 계정이 연결돼 있어요. 관리자가 계정을 정리한 뒤에 탈퇴할 수 있어요.',
-      });
-    }
-
-    // 5) 탈퇴 처리 + 개인 정보 익명화
+    // 4) 탈퇴 처리 + 이름 · 이메일만 지우기
     const forfeitedCredit = locked.creditBalance;
     const deletedAt = await userRepository.anonymizeAndDelete(user.id, connection);
     if (deletedAt === null) {
@@ -91,13 +86,13 @@ export async function deleteMe({
       throw new ConflictError({ message: '이미 탈퇴한 계정이에요.' });
     }
 
-    // 6) 남은 로그인 수단을 모두 끊어요. (Access 토큰은 만료 전까지 서명이 유효해도 app-auth 가 탈퇴 회원을 막아요)
+    // 5) 남은 로그인 수단을 모두 끊어요. (Access 토큰은 만료 전까지 서명이 유효해도 app-auth 가 탈퇴 회원을 막아요)
     await refreshTokenRepository.revokeActiveByUserId(user.id, 'account_deleted', connection);
 
-    // 7) 탈퇴한 계정으로 주문 알림이 가지 않게 기기 등록도 지워요.
+    // 6) 탈퇴한 계정으로 주문 알림이 가지 않게 기기 등록도 지워요.
     await pushTokenRepository.deleteByUserId(user.id, connection);
 
-    // 8) 관리 기록 (SRV-14) — 원래 작업과 같은 트랜잭션이라 함께 커밋 · 롤백돼요.
+    // 7) 관리 기록 (SRV-14) — 원래 작업과 같은 트랜잭션이라 함께 커밋 · 롤백돼요.
     await auditLogRepository.insertAuditLog(connection, {
       actor: { type: 'user', userId: user.id, role: scope.role },
       action: 'user.delete',
