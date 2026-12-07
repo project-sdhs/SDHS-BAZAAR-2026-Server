@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { logout, refreshTokens, socialLogin } from '../controllers/auth.controller.js';
+import { requireAppAuth } from '../middlewares/app-auth.js';
 import { rateLimitPolicies } from '../middlewares/rate-limit-policies.js';
 import { validateRequest } from '../middlewares/validate-request.js';
 import { refreshTokenBody, socialLoginBody } from '../models/auth.model.js';
@@ -22,5 +23,5 @@ authRouter.post(
   refreshTokens,
 );
 
-// 로그아웃은 가진 토큰만 폐기할 수 있어서 횟수 제한을 따로 두지 않아요.
-authRouter.post('/logout', validateRequest({ body: refreshTokenBody }), logout);
+// 로그아웃은 로그인한 사용자가 자기 Refresh 토큰만 폐기할 수 있어요. (Access 토큰 확인 필요)
+authRouter.post('/logout', requireAppAuth, validateRequest({ body: refreshTokenBody }), logout);

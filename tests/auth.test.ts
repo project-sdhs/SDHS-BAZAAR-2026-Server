@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { jwtVerify } from 'jose';
+import { jwtVerify, SignJWT } from 'jose';
 import request from 'supertest';
 import type { Response } from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,14 +11,14 @@ import type { AppUser } from '../src/models/app-user.model.js';
 import type { RefreshResult, SocialIdentity, SocialLoginResult } from '../src/models/auth.model.js';
 import type { RefreshToken } from '../src/models/refresh-token.model.js';
 import type { User } from '../src/models/user.model.js';
-import type { NewUser } from '../src/repositories/user.repository.js';
 import { UnauthorizedError } from '../src/utils/http-error.js';
 
 // CI 에는 MySQL · Redis 가 없어서 저장소 · 거래 · 횟수 제한을 가짜로 바꿔서 테스트해요.
 const fakeVerifier = vi.hoisted(() => ({ verifySocialToken: vi.fn() }));
 const fakeUsers = vi.hoisted(() => ({
   findById: vi.fn(),
-  findByAuthIncludingDeleted: vi.fn(),
+  findByAuth: vi.fn(),
+  findBySchoolMemberId: vi.fn(),
   insert: vi.fn(),
   updateLastLogin: vi.fn(),
   linkSchoolMember: vi.fn(),
@@ -30,6 +30,7 @@ const fakeTokens = vi.hoisted(() => ({
   revokeActiveByUserId: vi.fn(),
 }));
 const fakeMembers = vi.hoisted(() => ({ findByEmail: vi.fn() }));
+const fakeSettings = vi.hoisted(() => ({ lockSingleton: vi.fn() }));
 const fakeAppUser = vi.hoisted(() => ({ buildAppUser: vi.fn() }));
 const fakeRateLimit = vi.hoisted(() => ({ checkRateLimit: vi.fn() }));
 const fakeTransaction = vi.hoisted(() => ({ withTransaction: vi.fn() }));
@@ -38,6 +39,7 @@ vi.mock('../src/services/social-token.service.js', () => fakeVerifier);
 vi.mock('../src/repositories/user.repository.js', () => fakeUsers);
 vi.mock('../src/repositories/refresh-token.repository.js', () => fakeTokens);
 vi.mock('../src/repositories/school-member.repository.js', () => fakeMembers);
+vi.mock('../src/repositories/bazaar-settings.repository.js', () => fakeSettings);
 vi.mock('../src/services/app-user.service.js', () => fakeAppUser);
 vi.mock('../src/db/rate-limit.js', () => fakeRateLimit);
 vi.mock('../src/db/transaction.js', () => fakeTransaction);
@@ -131,16 +133,28 @@ function hashOf(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/** 로그아웃처럼 로그인이 필요한 API 에 붙일 Access 토큰 (app-auth 와 같은 HS256 · sub=회원 id) */
+function accessTokenFor(userId: number, expiresIn: string | number = '30m'): Promise<string> {
+  return new SignJWT({})
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+    .setSubject(String(userId))
+    .setIssuedAt()
+    .setExpirationTime(expiresIn)
+    .sign(new TextEncoder().encode(SECRET));
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   vi.stubEnv('JWT_ACCESS_SECRET', SECRET);
 
   fakeVerifier.verifySocialToken.mockResolvedValue(identity());
-  fakeUsers.findByAuthIncludingDeleted.mockResolvedValue(null);
+  fakeUsers.findByAuth.mockResolvedValue(null);
+  fakeUsers.findBySchoolMemberId.mockResolvedValue(null);
   fakeUsers.insert.mockResolvedValue(42);
   fakeUsers.findById.mockResolvedValue(user());
   fakeUsers.updateLastLogin.mockResolvedValue(undefined);
   fakeUsers.linkSchoolMember.mockResolvedValue(undefined);
+  fakeSettings.lockSingleton.mockResolvedValue(undefined);
   fakeMembers.findByEmail.mockResolvedValue({
     id: 7,
     email: 'gildong@sdh.hs.kr',
@@ -190,19 +204,21 @@ describe('POST /auth/social', () => {
     // 응답의 user 는 GET /users/me 와 같은 모양이라, 저장된 회원으로 만들어요.
     expect(fakeAppUser.buildAppUser).toHaveBeenCalledWith(expect.objectContaining({ id: 42 }));
 
-    // 학교 계정 이메일은 명부에서 같은 이메일을 찾아 연결해요.
-    expect(fakeMembers.findByEmail).toHaveBeenCalledWith('gildong@sdh.hs.kr');
+    // 학교 계정 이메일은 명부에서 같은 이메일을 찾아 연결해요. (회원을 만든 뒤 연결)
+    expect(fakeMembers.findByEmail).toHaveBeenCalledWith('gildong@sdh.hs.kr', {});
     expect(fakeUsers.insert).toHaveBeenCalledWith(
       expect.objectContaining({
         authProvider: 'google',
         authSubject: 'google-sub-42',
         email: 'gildong@sdh.hs.kr',
-        schoolMemberId: 7,
+        schoolMemberId: null,
       }),
       {},
     );
-    const [newUser] = fakeUsers.insert.mock.calls[0] as [NewUser];
-    expect(newUser.schoolMemberId).toBe(7);
+    expect(fakeUsers.linkSchoolMember).toHaveBeenCalledWith(42, 7, {});
+
+    // 같은 계정의 첫 로그인이 동시에 와도 회원이 하나만 생기게 설정 1행을 잠가요. (ERD 규칙 39)
+    expect(fakeSettings.lockSingleton).toHaveBeenCalledWith({});
 
     const body = bodyOf<SocialLoginResult>(res);
 
@@ -226,7 +242,7 @@ describe('POST /auth/social', () => {
   });
 
   it('이미 있는 회원이면 새로 만들지 않고 마지막 로그인 시각만 남긴다', async () => {
-    fakeUsers.findByAuthIncludingDeleted.mockResolvedValue(user());
+    fakeUsers.findByAuth.mockResolvedValue(user());
 
     const res = await request(app)
       .post('/auth/social')
@@ -238,10 +254,12 @@ describe('POST /auth/social', () => {
     expect(fakeUsers.linkSchoolMember).not.toHaveBeenCalled();
     expect(fakeTokens.insert).toHaveBeenCalledOnce();
     expect(bodyOf<SocialLoginResult>(res).isNewUser).toBe(false);
+    // 살아 있는 회원을 이미 찾았으므로 설정 행을 잠글 필요가 없어요.
+    expect(fakeSettings.lockSingleton).not.toHaveBeenCalled();
   });
 
   it('명부에 아직 연결되지 않은 회원이면 학교 계정 이메일로 연결한다', async () => {
-    fakeUsers.findByAuthIncludingDeleted.mockResolvedValue(user({ schoolMemberId: null }));
+    fakeUsers.findByAuth.mockResolvedValue(user({ schoolMemberId: null }));
     fakeUsers.findById.mockResolvedValue(user());
 
     const res = await request(app)
@@ -250,6 +268,18 @@ describe('POST /auth/social', () => {
 
     expect(res.status).toBe(200);
     expect(fakeUsers.linkSchoolMember).toHaveBeenCalledWith(42, 7, {});
+  });
+
+  it('그 명부에 이미 다른 살아 있는 회원이 붙어 있으면 연결하지 않는다', async () => {
+    fakeUsers.findByAuth.mockResolvedValue(user({ id: 42, schoolMemberId: null }));
+    fakeUsers.findBySchoolMemberId.mockResolvedValue(user({ id: 77 }));
+
+    const res = await request(app)
+      .post('/auth/social')
+      .send({ provider: 'google', token: 'google-id-token' });
+
+    expect(res.status).toBe(200);
+    expect(fakeUsers.linkSchoolMember).not.toHaveBeenCalled();
   });
 
   it('플랫폼을 안 보내면 refresh_tokens.platform 은 null 이다', async () => {
@@ -299,13 +329,16 @@ describe('POST /auth/social', () => {
     ['학교가 아닌 이메일', identity({ email: 'gildong@example.com', googleHostedDomain: null })],
     ['provider 가 확인하지 않은 이메일', identity({ emailVerified: false })],
     ['이메일이 없는 계정', identity({ email: null })],
+    ['hd 가 없는 개인 Gmail', identity({ googleHostedDomain: null })],
+    ['카카오 계정', identity({ provider: 'kakao', googleHostedDomain: null })],
+    ['Apple 계정', identity({ provider: 'apple', googleHostedDomain: null })],
   ])('%s 이면 명부를 조회하지 않는다', async (_name, verified) => {
     fakeVerifier.verifySocialToken.mockResolvedValue(verified);
     fakeUsers.findById.mockResolvedValue(user({ schoolMemberId: null, verifiedAt: null }));
 
     const res = await request(app)
       .post('/auth/social')
-      .send({ provider: 'google', token: 'google-id-token' });
+      .send({ provider: verified.provider, token: 'id-token' });
 
     expect(res.status).toBe(200);
     expect(fakeMembers.findByEmail).not.toHaveBeenCalled();
@@ -313,22 +346,26 @@ describe('POST /auth/social', () => {
       expect.objectContaining({ schoolMemberId: null }),
       {},
     );
+    expect(fakeUsers.linkSchoolMember).not.toHaveBeenCalled();
   });
 
-  it('탈퇴한 계정(auth_provider · auth_subject 가 같은 deleted_at 회원)이면 401 UNAUTHORIZED', async () => {
-    fakeUsers.findByAuthIncludingDeleted.mockResolvedValue(
-      user({ deletedAt: '2026-11-30T00:00:00.000Z' }),
-    );
+  it('탈퇴한 계정으로 다시 로그인하면 같은 OAuth 로 새 회원을 만든다 (ERD 규칙 39)', async () => {
+    // findByAuth 는 살아 있는 회원만 찾아요. 탈퇴한 회원은 없는 것과 같아요.
+    fakeUsers.findByAuth.mockResolvedValue(null);
+    fakeUsers.insert.mockResolvedValue(88);
+    fakeUsers.findById.mockResolvedValue(user({ id: 88 }));
 
     const res = await request(app)
       .post('/auth/social')
       .send({ provider: 'google', token: 'google-id-token' });
 
-    expect(res.status).toBe(401);
-    expect(res.body).toMatchObject({ code: 'UNAUTHORIZED' });
-    expect(fakeUsers.insert).not.toHaveBeenCalled();
-    expect(fakeTokens.insert).not.toHaveBeenCalled();
-    expect(fakeAppUser.buildAppUser).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    expect(fakeUsers.insert).toHaveBeenCalledWith(
+      expect.objectContaining({ authProvider: 'google', authSubject: 'google-sub-42' }),
+      {},
+    );
+    expect(fakeUsers.findById).toHaveBeenCalledWith(88, {});
+    expect(bodyOf<SocialLoginResult>(res).isNewUser).toBe(true);
   });
 
   it('소셜 토큰을 확인하지 못하면 401 UNAUTHORIZED 이고 회원을 만들지 않는다', async () => {
@@ -340,7 +377,7 @@ describe('POST /auth/social', () => {
 
     expect(res.status).toBe(401);
     expect(res.body).toMatchObject({ code: 'UNAUTHORIZED' });
-    expect(fakeUsers.findByAuthIncludingDeleted).not.toHaveBeenCalled();
+    expect(fakeUsers.findByAuth).not.toHaveBeenCalled();
     expect(fakeTokens.insert).not.toHaveBeenCalled();
   });
 
@@ -454,7 +491,7 @@ describe('POST /auth/refresh', () => {
     expect(fakeTokens.insert).not.toHaveBeenCalled();
   });
 
-  it('로그아웃으로 폐기된 토큰이면 401 이고 다른 기기 토큰은 건드리지 않는다', async () => {
+  it('로그아웃으로 폐기된 토큰이 다시 와도 탈취 의심으로 모든 토큰을 끊는다', async () => {
     fakeTokens.findByTokenHash.mockResolvedValue(
       refreshToken({ revokedAt: '2026-12-03T09:10:00.000Z', revokedReason: 'logout' }),
     );
@@ -462,7 +499,7 @@ describe('POST /auth/refresh', () => {
     const res = await request(app).post('/auth/refresh').send({ refreshToken: token });
 
     expect(res.status).toBe(401);
-    expect(fakeTokens.revokeActiveByUserId).not.toHaveBeenCalled();
+    expect(fakeTokens.revokeActiveByUserId).toHaveBeenCalledWith(42, 'reuse_detected', {});
     expect(fakeTokens.insert).not.toHaveBeenCalled();
   });
 
@@ -503,17 +540,34 @@ describe('POST /auth/refresh', () => {
 describe('POST /auth/logout', () => {
   const token = 'b'.repeat(43);
 
-  it('살아 있는 Refresh 토큰을 logout 으로 폐기하고 204 를 준다', async () => {
+  it('로그인한 본인의 Refresh 토큰을 logout 으로 폐기하고 204 를 준다', async () => {
     fakeTokens.findByTokenHash.mockResolvedValue(
       refreshToken({ id: 905, tokenHash: hashOf(token) }),
     );
 
-    const res = await request(app).post('/auth/logout').send({ refreshToken: token });
+    const res = await request(app)
+      .post('/auth/logout')
+      .set('Authorization', `Bearer ${await accessTokenFor(42)}`)
+      .send({ refreshToken: token });
 
     expect(res.status).toBe(204);
     expect(res.text).toBe('');
     expect(fakeTokens.findByTokenHash).toHaveBeenCalledWith(hashOf(token));
     expect(fakeTokens.revokeById).toHaveBeenCalledWith(905, 'logout');
+  });
+
+  it('다른 사람의 Refresh 토큰이면 폐기하지 않고 204 로 끝낸다', async () => {
+    fakeTokens.findByTokenHash.mockResolvedValue(
+      refreshToken({ id: 905, userId: 77, tokenHash: hashOf(token) }),
+    );
+
+    const res = await request(app)
+      .post('/auth/logout')
+      .set('Authorization', `Bearer ${await accessTokenFor(42)}`)
+      .send({ refreshToken: token });
+
+    expect(res.status).toBe(204);
+    expect(fakeTokens.revokeById).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -525,14 +579,43 @@ describe('POST /auth/logout', () => {
   ])('%s 이어도 204 로 조용히 끝낸다 (두 번 보내도 문제 없게)', async (_name, stored) => {
     fakeTokens.findByTokenHash.mockResolvedValue(stored);
 
-    const res = await request(app).post('/auth/logout').send({ refreshToken: token });
+    const res = await request(app)
+      .post('/auth/logout')
+      .set('Authorization', `Bearer ${await accessTokenFor(42)}`)
+      .send({ refreshToken: token });
 
     expect(res.status).toBe(204);
     expect(fakeTokens.revokeById).not.toHaveBeenCalled();
   });
 
+  it('Access 토큰이 없으면 401 UNAUTHORIZED (인증 없이 남의 토큰을 폐기할 수 없다)', async () => {
+    const res = await request(app).post('/auth/logout').send({ refreshToken: token });
+
+    expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ code: 'UNAUTHORIZED' });
+    expect(fakeTokens.findByTokenHash).not.toHaveBeenCalled();
+    expect(fakeTokens.revokeById).not.toHaveBeenCalled();
+  });
+
+  it('Access 토큰이 만료됐으면 401 TOKEN_EXPIRED', async () => {
+    const res = await request(app)
+      .post('/auth/logout')
+      .set(
+        'Authorization',
+        `Bearer ${await accessTokenFor(42, Math.floor(Date.now() / 1000) - 60)}`,
+      )
+      .send({ refreshToken: token });
+
+    expect(res.status).toBe(401);
+    expect(res.body).toMatchObject({ code: 'TOKEN_EXPIRED' });
+    expect(fakeTokens.findByTokenHash).not.toHaveBeenCalled();
+  });
+
   it('Refresh 토큰이 없으면 400 VALIDATION_FAILED', async () => {
-    const res = await request(app).post('/auth/logout').send({ refreshToken: '' });
+    const res = await request(app)
+      .post('/auth/logout')
+      .set('Authorization', `Bearer ${await accessTokenFor(42)}`)
+      .send({ refreshToken: '' });
 
     expect(res.status).toBe(400);
     expect(res.body).toMatchObject({ code: 'VALIDATION_FAILED' });

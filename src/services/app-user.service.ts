@@ -1,4 +1,4 @@
-import { SCHOOL_EMAIL_DOMAIN, isSchoolEmail } from '../config/social.js';
+import { SCHOOL_EMAIL_DOMAIN } from '../config/social.js';
 import type {
   AppClass,
   AppOperatingBooth,
@@ -36,11 +36,12 @@ function toAppClass(schoolClass: SchoolClass): AppClass {
 
 /**
  * 학교 계정으로 로그인했는지.
- * 학교 이메일(@sdh.hs.kr)이거나 Google Workspace 소속 도메인이 학교 도메인이면 학교 계정이에요.
- * 명부에 배정됐는지(assigned)와는 별개라서, 명부 연결이 취소돼도 이 값은 그대로예요.
+ * 학교 Google Workspace 소속 도메인(`hd`)이 학교 도메인인 Google 계정만 학교 계정이에요. (ERD 규칙 37)
+ * 카카오 · Apple · 개인 Gmail 은 이메일 끝자리가 같아도 학교 계정이 아니고,
+ * 명부에 배정됐는지(assigned)와는 별개라서 명부 연결이 취소돼도 이 값은 그대로예요.
  */
 function isSchoolAccount(user: User): boolean {
-  return user.googleHostedDomain === SCHOOL_EMAIL_DOMAIN || isSchoolEmail(user.email);
+  return user.authProvider === 'google' && user.googleHostedDomain === SCHOOL_EMAIL_DOMAIN;
 }
 
 export async function buildAppUser(user: User): Promise<AppUser> {
@@ -79,6 +80,13 @@ export async function buildAppUser(user: User): Promise<AppUser> {
         }))
       : [];
 
+  // 학생은 학번이 곧 입금 코드라 users.deposit_code 가 비어 있어요. (규칙 17)
+  // 방문객은 첫 충전 때 SRV-26 이 발급한 V 코드를 그대로 써요.
+  const depositCode =
+    member !== null && member.memberType === 'student' && member.studentNo !== null
+      ? member.studentNo
+      : user.depositCode;
+
   return {
     id: user.id,
     name: user.name,
@@ -87,7 +95,7 @@ export async function buildAppUser(user: User): Promise<AppUser> {
     accountType: scope.accountType,
     schoolAccount: isSchoolAccount(user),
     studentNo: member?.studentNo ?? null,
-    depositCode: user.depositCode,
+    depositCode,
     class: schoolClass === null ? null : toAppClass(schoolClass),
     role: scope.role,
     teacherClasses,

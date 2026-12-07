@@ -43,8 +43,23 @@ export function getAppleClientIds(source: NodeJS.ProcessEnv = process.env): stri
 }
 
 /**
+ * 카카오 앱 ID. (카카오 디벨로퍼스 앱의 "앱 ID" 숫자)
+ * 카카오 Access 토큰은 카카오 API 에 물어서 확인하는데, 그 응답의 `app_id` 가 이 값과 같아야
+ * 우리 앱이 발급받은 토큰이에요. (다른 앱 · 악성 앱이 받은 토큰을 그대로 쓰지 못하게)
+ */
+export function getKakaoAppId(source: NodeJS.ProcessEnv = process.env): string {
+  const value = (source.KAKAO_APP_ID ?? '').trim();
+
+  if (value === '') {
+    throw new Error('KAKAO_APP_ID 을 .env 에 적어 주세요. (예: KAKAO_APP_ID=1234567)');
+  }
+
+  return value;
+}
+
+/**
  * provider 의 토큰 검증에 필요한 audience 목록을 돌려줘요.
- * 카카오는 앱 키가 필요 없어요. (카카오 Access 토큰을 카카오 API 에서 직접 확인)
+ * 카카오는 JWT audience 대신 앱 ID(`KAKAO_APP_ID`)를 따로 확인해요. (getKakaoAppId)
  */
 export function getProviderAudiences(provider: AuthProvider): string[] | null {
   switch (provider) {

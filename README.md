@@ -98,10 +98,11 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 - `POST /auth/social` 본문: `{ "provider": "google" | "kakao" | "apple", "token": "…", "platform": "ios" | "android" | "web" }`. Google · Apple 은 ID 토큰, 카카오는 Access 토큰을 보내요. `platform` 은 생략하면 `null` 로 저장돼요.
 - `POST /auth/refresh` 는 토큰을 회전해요. 응답은 `{ accessToken, accessTokenExpiresIn, refreshToken, refreshTokenExpiresIn, tokenType }` 이에요. 한 번 쓴 Refresh 토큰은 `rotated` 로 폐기되고, 폐기된 토큰을 다시 보내면 탈취 의심(`reuse_detected`)으로 그 회원의 모든 기기 토큰을 끊어요.
-- `POST /auth/logout` 은 그 Refresh 토큰만 `logout` 으로 폐기해요. 없는 · 이미 폐기된 토큰도 `204` 로 끝나요.
-- provider 가 확인해 준 `@sdh.hs.kr` 이메일이면 `school_members` 명부에서 같은 이메일을 찾아 `school_member_id` · `verified_at` 을 채워요. 명부에 없으면 방문객으로 남아요. 탈퇴한 계정(`deleted_at`)으로 다시 로그인하면 `401 UNAUTHORIZED` 예요. (API 명세상 `/auth/social` 이 돌려주는 것은 `400` · `401` · `429` 이고 `403` 이 아니에요)
+- `POST /auth/logout` 은 로그인한 본인의 Access 토큰(`Authorization: Bearer`)이 있어야 하고, 그 Refresh 토큰만 `logout` 으로 폐기해요. 없는 · 이미 폐기된 토큰, 다른 사람 토큰이어도 `204` 로 끝나요.
+- 학교 명부 자동 연결은 학교 Google Workspace 계정(`hd` = `sdh.hs.kr`)이 확인한 학교 이메일일 때만 해요. 카카오 · Apple · 개인 Gmail 은 이메일이 같아도 연결하지 않고, 명부 한 줄에 회원이 둘 붙지 않게 사용자 행 → 구성원 행 순서로 잠가요. 명부에 없으면 방문객으로 남아요. 탈퇴한 계정(`deleted_at`)으로 다시 로그인하면 새 계정(잔액 0)을 만들어요. (ERD 규칙 39)
+- 첫 로그인이 동시에 와도 회원이 하나만 생기게 설정 1행(`bazaar_settings`)을 `FOR UPDATE` 로 잠그고 다시 찾은 뒤 INSERT 해요.
 - 로그인 · 갱신에는 SRV-12 의 `login` 횟수 제한(IP 기준 1분 300번)을 걸어요.
-- `.env` 에 `GOOGLE_CLIENT_IDS` · `APPLE_CLIENT_IDS`(쉼표 구분 audience)를 적어야 각 provider 로그인이 동작해요. 카카오는 앱 키가 필요 없어요. (카카오 API 에 Access 토큰을 물어봐요)
+- `.env` 에 `GOOGLE_CLIENT_IDS` · `APPLE_CLIENT_IDS`(쉼표 구분 audience) 와 `KAKAO_APP_ID` 를 적어야 각 provider 로그인이 동작해요. 카카오는 Access 토큰 정보 API(`/v1/user/access_token_info`)의 `app_id` 가 우리 앱 ID 와 같을 때만 통과시켜요.
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 

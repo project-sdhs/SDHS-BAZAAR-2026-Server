@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, errors, jwtVerify, type JWTVerifyGetKey } from 'jose';
 
-import { getProviderAudiences } from '../config/social.js';
+import { getKakaoAppId, getProviderAudiences } from '../config/social.js';
 import type { SocialIdentity } from '../models/auth.model.js';
 import type { AuthProvider } from '../models/user.model.js';
 import { InternalServerError, UnauthorizedError } from '../utils/http-error.js';
@@ -10,6 +10,7 @@ import { InternalServerError, UnauthorizedError } from '../utils/http-error.js';
  *
  * - Google · Apple 은 앱에서 받은 ID 토큰(JWT)을 각 회사의 공개키(JWKS)로 확인해요.
  * - 카카오는 앱에서 받은 Access 토큰을 카카오 API 에 물어서 확인해요.
+ *   먼저 토큰 정보 API 로 `app_id`(우리 앱이 발급한 토큰인지)를 확인하고, 그다음 회원 정보를 읽어요.
  * - 네트워크를 타는 부분은 deps 로 바꿀 수 있어서, 테스트에서는 가짜 키 · 가짜 fetch 를 넣어요.
  */
 
@@ -19,6 +20,9 @@ const GOOGLE_ISSUERS = ['https://accounts.google.com', 'accounts.google.com'];
 const APPLE_ISSUER = 'https://appleid.apple.com';
 
 const KAKAO_USER_API = 'https://kapi.kakao.com/v2/user/me';
+
+/** Access 토큰 정보(만료 · 우리 앱 발급 여부)를 확인하는 API */
+const KAKAO_TOKEN_INFO_API = 'https://kapi.kakao.com/v1/user/access_token_info';
 
 /** provider 가 토큰을 확인해 주지 못했을 때 앱에 보여 줄 문장 */
 const INVALID_TOKEN_MESSAGE = '소셜 로그인 정보를 확인하지 못했어요. 다시 로그인해 주세요.';
@@ -181,10 +185,10 @@ function readKakaoProfile(body: unknown): KakaoProfile {
   };
 }
 
-async function verifyKakao(token: string, doFetch: FetchLike): Promise<SocialIdentity> {
+async function fetchKakao(doFetch: FetchLike, url: string, token: string): Promise<unknown> {
   let response: Response;
   try {
-    response = await doFetch(KAKAO_USER_API, {
+    response = await doFetch(url, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
@@ -203,14 +207,39 @@ async function verifyKakao(token: string, doFetch: FetchLike): Promise<SocialIde
     throw new InternalServerError({ message: '카카오 로그인 확인에 실패했어요.' });
   }
 
-  let body: unknown;
   try {
-    body = await response.json();
+    return await response.json();
   } catch {
     throw new InternalServerError({ message: '카카오 로그인 응답을 읽지 못했어요.' });
   }
+}
 
-  const profile = readKakaoProfile(body);
+/**
+ * 카카오 토큰 정보 API 의 `app_id` 가 우리 앱 ID 와 같은지 확인해요. (ERD 규칙 40 · 리뷰)
+ * 다르면 다른 앱(악성 앱 포함)이 받은 토큰이라 우리 앱에 그 사람으로 로그인할 수 없어요. (401)
+ */
+function assertKakaoAppId(body: unknown): void {
+  if (typeof body !== 'object' || body === null) {
+    throw new InternalServerError({ message: '카카오 토큰 정보를 읽지 못했어요.' });
+  }
+
+  const { app_id: appId } = body as { app_id?: unknown };
+  if (typeof appId !== 'number' && typeof appId !== 'string') {
+    throw new InternalServerError({ message: '카카오 토큰 정보에 앱 ID 가 없어요.' });
+  }
+
+  // 앱 ID 는 숫자로 오지만 env 는 문자열이라 둘 다 문자열로 맞춰 비교해요.
+  if (String(appId) !== getKakaoAppId()) {
+    throw invalidToken();
+  }
+}
+
+async function verifyKakao(token: string, doFetch: FetchLike): Promise<SocialIdentity> {
+  // 1) 이 토큰이 우리 앱(KAKAO_APP_ID)에서 발급된 것인지 먼저 확인해요.
+  assertKakaoAppId(await fetchKakao(doFetch, KAKAO_TOKEN_INFO_API, token));
+
+  // 2) 우리 앱 토큰이면 회원 정보를 읽어요.
+  const profile = readKakaoProfile(await fetchKakao(doFetch, KAKAO_USER_API, token));
   return {
     provider: 'kakao',
     subject: profile.subject,

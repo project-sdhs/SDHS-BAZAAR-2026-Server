@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 
 import type { RefreshResult, SocialLoginResult } from '../models/auth.model.js';
 import { refreshTokenBody, socialLoginBody } from '../models/auth.model.js';
+import type { AppAuthLocals } from '../middlewares/app-auth.js';
 import type { ValidatedRequestLocals } from '../middlewares/validate-request.js';
 import * as authService from '../services/auth.service.js';
 
@@ -23,11 +24,11 @@ export async function refreshTokens(
   res.json(await authService.refresh(res.locals.validated.body));
 }
 
-/** POST /auth/logout — Refresh 토큰 폐기 (204, 본문 없음) */
+/** POST /auth/logout — 로그인한 본인의 Refresh 토큰 폐기 (204, 본문 없음) */
 export async function logout(
   _req: Request,
-  res: Response<void, ValidatedRequestLocals<{ body: typeof refreshTokenBody }>>,
+  res: Response<void, ValidatedRequestLocals<{ body: typeof refreshTokenBody }> & AppAuthLocals>,
 ): Promise<void> {
-  await authService.logout(res.locals.validated.body);
+  await authService.logout(res.locals.validated.body, res.locals.auth.userId);
   res.status(204).send();
 }

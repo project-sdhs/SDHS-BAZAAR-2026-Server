@@ -31,7 +31,7 @@ function user(overrides: Partial<User> = {}): User {
     verifiedAt: '2026-10-20T01:30:00.000Z',
     verifiedByUserId: null,
     verifiedByAdminId: null,
-    depositCode: '2205',
+    depositCode: null,
     creditBalance: 0,
     lastLoginAt: '2026-10-23T00:00:00.000Z',
     createdAt: '2026-10-20T01:30:00.000Z',
@@ -119,6 +119,9 @@ describe('buildAppUser', () => {
       verifiedAt: '2026-10-20T01:30:00.000Z',
       operatingBooths: [{ boothId: 23, name: '2-3 타코야끼', role: 'class_leader' }],
     });
+
+    // 명부에 연결된 학생은 학번이 곧 입금 코드예요. (users.deposit_code 는 비어 있음)
+    expect(result.depositCode).toBe('2205');
 
     // 역할 · 범위는 SRV-08 계산을 그대로 써요.
     expect(fakeScope.computeAppScope).toHaveBeenCalledWith(expect.objectContaining({ id: 1042 }));
@@ -224,6 +227,50 @@ describe('buildAppUser', () => {
     );
 
     expect(result.schoolAccount).toBe(false);
+  });
+
+  it('카카오 계정은 학교 이메일이어도 schoolAccount 가 false 다', async () => {
+    fakeScope.computeAppScope.mockResolvedValue(
+      scope({
+        role: 'student',
+        accountType: 'visitor',
+        schoolMemberId: null,
+        classId: null,
+        operatingBooths: [],
+      }),
+    );
+
+    const result = await buildAppUser(
+      user({
+        authProvider: 'kakao',
+        email: 'gildong@sdh.hs.kr',
+        googleHostedDomain: null,
+        schoolMemberId: null,
+        verifiedAt: null,
+      }),
+    );
+
+    expect(result.schoolAccount).toBe(false);
+  });
+
+  it('선생님은 학번이 없어서 입금 코드가 users.deposit_code(V 코드) 그대로다', async () => {
+    fakeScope.computeAppScope.mockResolvedValue(
+      scope({
+        role: 'teacher',
+        accountType: 'teacher',
+        classId: null,
+        teacherClassIds: [],
+        operatingBooths: [],
+      }),
+    );
+    fakeMembers.findById.mockResolvedValue(
+      member({ memberType: 'teacher', classId: null, studentNo: null, isClassLeader: false }),
+    );
+    fakeAppScopeRepository.findBoothNamesByIds.mockResolvedValue([]);
+
+    const result = await buildAppUser(user({ depositCode: 'V3071' }));
+
+    expect(result).toMatchObject({ depositCode: 'V3071', studentNo: null });
   });
 
   it('명부 연결이 삭제돼 구성원을 못 찾으면 assigned 가 false 다', async () => {

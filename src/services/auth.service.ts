@@ -8,7 +8,7 @@ import {
   REFRESH_TOKEN_TTL_SECONDS,
   getAccessTokenSecret,
 } from '../config/auth.js';
-import { isSchoolEmail } from '../config/social.js';
+import { SCHOOL_EMAIL_DOMAIN, isSchoolEmail } from '../config/social.js';
 import { withTransaction } from '../db/transaction.js';
 import type {
   IssuedTokens,
@@ -19,7 +19,7 @@ import type {
 } from '../models/auth.model.js';
 import { TOKEN_TYPE } from '../models/auth.model.js';
 import type { RefreshTokenPlatform } from '../models/refresh-token.model.js';
-import type { SchoolMember } from '../models/school-member.model.js';
+import * as bazaarSettingsRepository from '../repositories/bazaar-settings.repository.js';
 import * as refreshTokenRepository from '../repositories/refresh-token.repository.js';
 import * as schoolMemberRepository from '../repositories/school-member.repository.js';
 import * as userRepository from '../repositories/user.repository.js';
@@ -95,38 +95,66 @@ async function issueSession(
 }
 
 /**
- * 학교 명부(school_members)에서 같은 이메일을 찾아요.
- * provider 가 확인해 준 학교 계정 이메일(@sdh.hs.kr)일 때만 찾아요.
+ * 학교 명부 자동 연결 대상인지. (ERD 규칙 37)
+ * 학교 Google Workspace 계정(`hd` 가 학교 도메인)이 확인한 학교 이메일일 때만 연결해요.
+ * 카카오 · Apple · 개인 Gmail 은 이메일이 같아도 연결하지 않아요.
  */
-async function findSchoolMember(identity: SocialIdentity): Promise<SchoolMember | null> {
-  if (!identity.emailVerified || identity.email === null || !isSchoolEmail(identity.email)) {
-    return null;
+function isSchoolGoogleAccount(identity: SocialIdentity): boolean {
+  return (
+    identity.provider === 'google' &&
+    identity.emailVerified &&
+    identity.googleHostedDomain === SCHOOL_EMAIL_DOMAIN &&
+    isSchoolEmail(identity.email)
+  );
+}
+
+/**
+ * 학교 명부에 아직 연결되지 않은 회원이면 명부에 연결해요. (ERD 규칙 37)
+ * - 사용자 행을 먼저 잠근 뒤 이 함수를 불러요. 여기서는 구성원 행을 잠가요. (사용자 → 구성원 순서)
+ * - 그 명부에 이미 다른 살아 있는 회원이 붙어 있으면 연결하지 않고 방문객으로 남겨요.
+ */
+async function linkSchoolMember(
+  userId: number,
+  currentSchoolMemberId: number | null,
+  identity: SocialIdentity,
+  connection: PoolConnection,
+): Promise<void> {
+  if (currentSchoolMemberId !== null || identity.email === null) {
+    return;
+  }
+  if (!isSchoolGoogleAccount(identity)) {
+    return;
   }
 
-  return schoolMemberRepository.findByEmail(identity.email);
+  const member = await schoolMemberRepository.findByEmail(identity.email, connection);
+  if (member === null) {
+    return;
+  }
+
+  const owner = await userRepository.findBySchoolMemberId(member.id, connection);
+  if (owner !== null && owner.id !== userId) {
+    return;
+  }
+
+  await userRepository.linkSchoolMember(userId, member.id, connection);
 }
 
 /**
  * 소셜 로그인. 처음 보는 계정이면 회원을 만들고, 이미 있으면 마지막 로그인 시각만 남겨요.
- * 탈퇴한 계정은 새로 만들지 않고 401 로 막아요. (같은 소셜 계정으로 다시 가입해 탈퇴를 피하지 못하게)
+ * 탈퇴한 계정(deleted_at)은 없는 회원이라 같은 OAuth 로 오면 새 계정을 만들어요. (ERD 규칙 39)
  * 응답의 user 는 GET /users/me 와 같은 모양이라, 앱이 로그인 직후 따로 /users/me 를 부르지 않아도 돼요.
  */
 export async function socialLogin(input: SocialLoginInput): Promise<SocialLoginResult> {
   const identity = await verifySocialToken(input.provider, input.token);
-  const schoolMember = await findSchoolMember(identity);
 
   const session = await withTransaction(async (connection) => {
-    const existing = await userRepository.findByAuthIncludingDeleted(
-      identity.provider,
-      identity.subject,
-      connection,
-    );
+    let existing = await userRepository.findByAuth(identity.provider, identity.subject, connection);
 
-    if (existing !== null && existing.deletedAt !== null) {
-      // API 명세상 /auth/social 이 돌려줄 수 있는 것은 401 UNAUTHORIZED 예요. (403 아님)
-      throw new UnauthorizedError({
-        message: '탈퇴한 계정이에요. 같은 계정으로는 다시 로그인할 수 없어요.',
-      });
+    // ERD 규칙 39: 없는 회원은 FOR UPDATE 로 잠을 수 없어서, 설정 1행을 잠근 뒤 다시 찾아요.
+    // (READ COMMITTED 라 잠그지 않으면 거의 동시에 온 첫 로그인이 둘 다 "없음"을 보고 회원을 둘 만듦)
+    if (existing === null) {
+      await bazaarSettingsRepository.lockSingleton(connection);
+      existing = await userRepository.findByAuth(identity.provider, identity.subject, connection);
     }
 
     const isNewUser = existing === null;
@@ -140,15 +168,14 @@ export async function socialLogin(input: SocialLoginInput): Promise<SocialLoginR
           email: identity.email,
           googleHostedDomain: identity.googleHostedDomain,
           name: identity.name,
-          schoolMemberId: schoolMember?.id ?? null,
+          schoolMemberId: null,
         },
         connection,
       );
+      await linkSchoolMember(userId, null, identity, connection);
     } else {
       userId = existing.id;
-      if (existing.schoolMemberId === null && schoolMember !== null) {
-        await userRepository.linkSchoolMember(userId, schoolMember.id, connection);
-      }
+      await linkSchoolMember(userId, existing.schoolMemberId, identity, connection);
       await userRepository.updateLastLogin(userId, connection);
     }
 
@@ -179,40 +206,40 @@ export async function socialLogin(input: SocialLoginInput): Promise<SocialLoginR
 /**
  * Refresh 토큰을 새 것으로 바꿔 줘요. (회전)
  * - 한 번 쓴 토큰은 'rotated' 로 폐기되고, 다시 보내면 401 이에요.
- * - 폐기된 토큰을 또 보내면 탈취 의심이라 그 회원의 살아 있는 토큰을 모두 끊어요. ('reuse_detected')
+ * - 폐기된 토큰(회전 · 로그아웃 모두)을 또 보내면 탈취 의심이라 그 회원의 살아 있는 토큰을 모두 끊어요. ('reuse_detected')
  * - 만료 · 폐기 · 탈퇴 회원은 401 이에요.
+ *
+ * 폐기는 트랜잭션 안에서 기록하고 커밋한 뒤에 401 을 던져요. (401 을 안에서 던지면 ROLLBACK 이라 폐기가 사라짐)
  */
 export async function refresh(input: { refreshToken: string }): Promise<RefreshResult> {
   const tokenHash = hashRefreshToken(input.refreshToken);
 
-  return withTransaction(async (connection) => {
+  const result = await withTransaction(async (connection): Promise<RefreshResult | null> => {
     const stored = await refreshTokenRepository.findByTokenHash(tokenHash, connection);
 
     if (stored === null) {
-      throw new UnauthorizedError({ message: LOGIN_EXPIRED_MESSAGE });
+      return null;
     }
 
     if (stored.revokedAt !== null) {
-      // 이미 회전으로 바뀐 토큰이 다시 왔어요. 같은 토큰이 두 곳에서 쓰인 것으로 보고 모두 끊어요.
-      if (stored.revokedReason === 'rotated') {
-        await refreshTokenRepository.revokeActiveByUserId(
-          stored.userId,
-          'reuse_detected',
-          connection,
-        );
-      }
-      throw new UnauthorizedError({ message: LOGIN_EXPIRED_MESSAGE });
+      // 이미 폐기된 토큰이 다시 왔어요. (회전 · 로그아웃 모두) 같은 토큰이 두 곳에서 쓰인 것으로 보고 모두 끊어요.
+      await refreshTokenRepository.revokeActiveByUserId(
+        stored.userId,
+        'reuse_detected',
+        connection,
+      );
+      return null;
     }
 
     if (new Date(stored.expiresAt).getTime() <= Date.now()) {
-      throw new UnauthorizedError({ message: LOGIN_EXPIRED_MESSAGE });
+      return null;
     }
 
     const user = await userRepository.findById(stored.userId, connection);
     if (user === null) {
       // 탈퇴한 회원은 남은 토큰도 쓸 수 없어요.
       await refreshTokenRepository.revokeById(stored.id, 'account_deleted', { connection });
-      throw new UnauthorizedError({ message: LOGIN_EXPIRED_MESSAGE });
+      return null;
     }
 
     const session = await issueSession(user.id, stored.platform, connection);
@@ -230,16 +257,22 @@ export async function refresh(input: { refreshToken: string }): Promise<RefreshR
       tokenType: session.tokenType,
     };
   });
+
+  if (result === null) {
+    throw new UnauthorizedError({ message: LOGIN_EXPIRED_MESSAGE });
+  }
+
+  return result;
 }
 
 /**
- * 로그아웃: Refresh 토큰을 폐기해요.
- * 이미 폐기됐거나 없는 토큰이어도 성공으로 처리해요. (앱이 두 번 보내도 문제 없게)
+ * 로그아웃: 로그인한 본인의 Refresh 토큰만 폐기해요. (API 명세: 권한은 로그인한 사용자 본인 것만)
+ * 이미 폐기됐거나 없는 토큰, 다른 사람 토큰이어도 204 로 조용히 끝내요. (앱이 두 번 보내도 문제 없게)
  */
-export async function logout(input: { refreshToken: string }): Promise<void> {
+export async function logout(input: { refreshToken: string }, userId: number): Promise<void> {
   const stored = await refreshTokenRepository.findByTokenHash(hashRefreshToken(input.refreshToken));
 
-  if (stored === null || stored.revokedAt !== null) {
+  if (stored === null || stored.revokedAt !== null || stored.userId !== userId) {
     return;
   }
 

@@ -1,4 +1,5 @@
 import type { RowDataPacket } from 'mysql2';
+import type { PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
 import type {
@@ -71,12 +72,19 @@ export async function findById(id: number): Promise<SchoolMember | null> {
 }
 
 // 학교 이메일로 구성원 조회
-export async function findByEmail(email: string): Promise<SchoolMember | null> {
-  const [rows] = await getPool().execute<SchoolMemberRow[]>(
+// connection 을 넘기면 그 트랜잭션에서 실행하고 그 행을 잠가요. (FOR UPDATE → 명부 한 줄에 회원이 둘 붙지 않게)
+export async function findByEmail(
+  email: string,
+  connection?: PoolConnection,
+): Promise<SchoolMember | null> {
+  const executor = connection ?? getPool();
+
+  const [rows] = await executor.execute<SchoolMemberRow[]>(
     `SELECT *
      FROM school_members
      WHERE email = ? AND deleted_at IS NULL
-     LIMIT 1`,
+     LIMIT 1
+     ${connection ? 'FOR UPDATE' : ''}`,
     [email.toLowerCase()],
   );
 

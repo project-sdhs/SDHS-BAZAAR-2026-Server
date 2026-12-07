@@ -89,28 +89,14 @@ export async function findById(id: number, connection?: PoolConnection): Promise
   return rows.length > 0 ? toUser(rows[0]) : null;
 }
 
-export async function findByAuth(provider: AuthProvider, subject: string): Promise<User | null> {
-  const [rows] = await getPool().execute<UserRow[]>(
-    `SELECT *
-     FROM users
-     WHERE auth_provider = ?
-       AND auth_subject = ?
-       AND deleted_at IS NULL
-     LIMIT 1`,
-    [provider, subject],
-  );
-
-  return rows.length > 0 ? toUser(rows[0]) : null;
-}
-
 /**
- * provider · subject 로 회원을 찾아요. 탈퇴한 회원도 돌려줘요.
- * (탈퇴한 계정으로 다시 가입하지 못하게 로그인에서 확인할 때 써요)
+ * provider · subject 로 살아 있는 회원을 찾아요. (탈퇴한 회원은 null)
+ *
+ * ERD 규칙 39: 탈퇴한 계정도 "없는 회원"이라, 같은 OAuth 로 다시 오면 새 계정을 만들어요.
  *
  * connection 을 넘기면 같은 트랜잭션에서 실행하고 그 행을 잠가요. (FOR UPDATE)
- * → 같은 계정으로 동시에 첫 로그인이 와도 회원이 두 번 만들어지지 않게 해요.
  */
-export async function findByAuthIncludingDeleted(
+export async function findByAuth(
   provider: AuthProvider,
   subject: string,
   connection?: PoolConnection,
@@ -122,9 +108,34 @@ export async function findByAuthIncludingDeleted(
      FROM users
      WHERE auth_provider = ?
        AND auth_subject = ?
+       AND deleted_at IS NULL
      LIMIT 1
      ${connection ? 'FOR UPDATE' : ''}`,
     [provider, subject],
+  );
+
+  return rows.length > 0 ? toUser(rows[0]) : null;
+}
+
+/**
+ * 학교 명부(school_members)에 이미 붙어 있는 살아 있는 회원을 찾아요.
+ * 명부 한 줄에 회원이 둘 붙지 않게 로그인에서 확인할 때 써요. (ERD 규칙 37)
+ *
+ * connection 을 넘기면 같은 트랜잭션에서 실행해요.
+ */
+export async function findBySchoolMemberId(
+  schoolMemberId: number,
+  connection?: PoolConnection,
+): Promise<User | null> {
+  const executor = connection ?? getPool();
+
+  const [rows] = await executor.execute<UserRow[]>(
+    `SELECT *
+     FROM users
+     WHERE school_member_id = ?
+       AND deleted_at IS NULL
+     LIMIT 1`,
+    [schoolMemberId],
   );
 
   return rows.length > 0 ? toUser(rows[0]) : null;

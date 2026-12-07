@@ -9,7 +9,7 @@ import * as userRepository from '../../src/repositories/user.repository.js';
 
 /** SRV-18 에서 추가한 회원 · Refresh 토큰 저장소 함수 (실제 MySQL) */
 describe('앱 인증 Repository DB 테스트', () => {
-  it('회원을 만들고 찾고, 탈퇴한 계정도 따로 찾아낸다', async () => {
+  it('회원을 만들고 찾고, 탈퇴한 계정은 살아 있는 회원 조회에서 빠진다', async () => {
     const pool = getPool();
     const unique = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
@@ -82,17 +82,25 @@ describe('앱 인증 Repository DB 테스트', () => {
         await pool.execute('DELETE FROM users WHERE id = ?', [unlinkedId]);
       }
 
-      // 탈퇴하면 일반 조회는 null, 탈퇴 계정 포함 조회는 deletedAt 이 채워진 채로 찾아와요.
+      // 탈퇴하면 살아 있는 회원 조회(findByAuth)에서 빠져요. (ERD 규칙 39: 같은 OAuth 로 오면 새 계정)
       await pool.execute('UPDATE users SET deleted_at = CURRENT_TIMESTAMP(3) WHERE id = ?', [
         userId,
       ]);
       expect(await userRepository.findByAuth('google', `srv18-${unique}`)).toBeNull();
-      const withdrawn = await userRepository.findByAuthIncludingDeleted(
-        'google',
-        `srv18-${unique}`,
-      );
-      expect(withdrawn?.id).toBe(userId);
-      expect(withdrawn?.deletedAt).not.toBeNull();
+
+      // 탈퇴한 회원과 같은 (provider, subject) 로 새 회원을 만들 수 있어요.
+      const againId = await userRepository.insert({
+        authProvider: 'google',
+        authSubject: `srv18-${unique}`,
+        email: `srv18-${unique}@sdh.hs.kr`,
+        googleHostedDomain: 'sdh.hs.kr',
+        name: '테스트 학생',
+        schoolMemberId: null,
+      });
+      expect(againId).not.toBe(userId);
+      expect((await userRepository.findByAuth('google', `srv18-${unique}`))?.id).toBe(againId);
+
+      await pool.execute('DELETE FROM users WHERE id = ?', [againId]);
     } finally {
       if (userId !== null) {
         await pool.execute('DELETE FROM users WHERE id = ?', [userId]);

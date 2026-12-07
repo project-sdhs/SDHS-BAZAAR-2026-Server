@@ -7,6 +7,7 @@ import { InternalServerError, UnauthorizedError } from '../src/utils/http-error.
 
 const GOOGLE_CLIENT_ID = 'client-1.apps.googleusercontent.com';
 const APPLE_CLIENT_ID = 'com.sdhs.bazaar';
+const KAKAO_APP_ID = '1234567';
 
 /** 테스트용 RSA 키 (실제 Google · Apple 공개키 대신 써요) */
 type KeyPair = Awaited<ReturnType<typeof generateKeyPair>>;
@@ -29,6 +30,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.stubEnv('GOOGLE_CLIENT_IDS', GOOGLE_CLIENT_ID);
   vi.stubEnv('APPLE_CLIENT_IDS', APPLE_CLIENT_ID);
+  vi.stubEnv('KAKAO_APP_ID', KAKAO_APP_ID);
 });
 
 afterEach(() => {
@@ -202,17 +204,32 @@ describe('카카오 Access 토큰 확인', () => {
     });
   }
 
-  it('카카오 API 에 Access 토큰을 보내고 회원 번호 · 이메일 · 닉네임을 읽는다', async () => {
-    const fakeFetch = vi.fn().mockResolvedValue(
-      fetchResponse(200, {
-        id: 123456789,
-        kakao_account: {
-          email: 'Gildong@SDH.HS.KR',
-          is_email_verified: true,
-          profile: { nickname: '홍길동' },
-        },
-      }),
+  /** 우리 앱이 발급한 토큰 정보 응답 */
+  function tokenInfo(appId: number | string = Number(KAKAO_APP_ID)) {
+    return { id: 123456789, expires_in: 43199, app_id: appId };
+  }
+
+  /** 토큰 정보 API · 회원 정보 API 를 URL 로 나눠 응답하는 가짜 fetch */
+  function kakaoFetch(
+    profile: unknown = {
+      id: 123456789,
+      kakao_account: {
+        email: 'Gildong@SDH.HS.KR',
+        is_email_verified: true,
+        profile: { nickname: '홍길동' },
+      },
+    },
+    info: unknown = tokenInfo(),
+  ) {
+    return vi.fn((url: string) =>
+      Promise.resolve(
+        fetchResponse(200, url.endsWith('/v1/user/access_token_info') ? info : profile),
+      ),
     );
+  }
+
+  it('우리 앱이 발급한 토큰이면 회원 번호 · 이메일 · 닉네임을 읽는다', async () => {
+    const fakeFetch = kakaoFetch();
     const kakao = createSocialTokenVerifier({ fetch: fakeFetch });
 
     await expect(kakao('kakao', 'kakao-access-token')).resolves.toEqual({
@@ -224,18 +241,43 @@ describe('카카오 Access 토큰 확인', () => {
       googleHostedDomain: null,
     });
 
-    expect(fakeFetch).toHaveBeenCalledWith(
+    // 1) 토큰 정보로 앱 ID 를 먼저 확인하고 2) 회원 정보를 읽어요.
+    expect(fakeFetch).toHaveBeenNthCalledWith(
+      1,
+      'https://kapi.kakao.com/v1/user/access_token_info',
+      expect.objectContaining({ headers: { Authorization: 'Bearer kakao-access-token' } }),
+    );
+    expect(fakeFetch).toHaveBeenNthCalledWith(
+      2,
       'https://kapi.kakao.com/v2/user/me',
-      expect.objectContaining({
-        headers: { Authorization: 'Bearer kakao-access-token' },
-      }),
+      expect.objectContaining({ headers: { Authorization: 'Bearer kakao-access-token' } }),
     );
   });
 
+  it('다른 앱이 발급한 토큰(app_id 가 다름)이면 401 UNAUTHORIZED 이고 회원 정보를 읽지 않는다', async () => {
+    const fakeFetch = kakaoFetch(undefined, tokenInfo(9999999));
+    const kakao = createSocialTokenVerifier({ fetch: fakeFetch });
+
+    await expect(kakao('kakao', 'other-app-token')).rejects.toBeInstanceOf(UnauthorizedError);
+    expect(fakeFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('토큰 정보에 app_id 가 없으면 서버 에러(500)로 올린다', async () => {
+    const fakeFetch = kakaoFetch(undefined, { id: 1, expires_in: 43199 });
+    const kakao = createSocialTokenVerifier({ fetch: fakeFetch });
+
+    await expect(kakao('kakao', 'token')).rejects.toBeInstanceOf(InternalServerError);
+  });
+
+  it('KAKAO_APP_ID 가 없으면 서버 설정 에러로 올린다', async () => {
+    vi.stubEnv('KAKAO_APP_ID', '');
+    const kakao = createSocialTokenVerifier({ fetch: kakaoFetch() });
+
+    await expect(kakao('kakao', 'token')).rejects.toThrow('KAKAO_APP_ID');
+  });
+
   it('닉네임이 profile 에 없으면 properties.nickname 을 쓴다', async () => {
-    const fakeFetch = vi
-      .fn()
-      .mockResolvedValue(fetchResponse(200, { id: 1, properties: { nickname: '길동' } }));
+    const fakeFetch = kakaoFetch({ id: 1, properties: { nickname: '길동' } });
     const kakao = createSocialTokenVerifier({ fetch: fakeFetch });
 
     await expect(kakao('kakao', 'token')).resolves.toMatchObject({
@@ -269,8 +311,8 @@ describe('카카오 Access 토큰 확인', () => {
     await expect(kakao('kakao', 'token')).rejects.toBeInstanceOf(InternalServerError);
   });
 
-  it('카카오 응답에 회원 번호가 없으면 서버 에러(500)로 올린다', async () => {
-    const fakeFetch = vi.fn().mockResolvedValue(fetchResponse(200, { kakao_account: {} }));
+  it('카카오 회원 정보 응답에 회원 번호가 없으면 서버 에러(500)로 올린다', async () => {
+    const fakeFetch = kakaoFetch({ kakao_account: {} });
     const kakao = createSocialTokenVerifier({ fetch: fakeFetch });
 
     await expect(kakao('kakao', 'token')).rejects.toBeInstanceOf(InternalServerError);
