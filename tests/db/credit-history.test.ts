@@ -7,8 +7,8 @@ import { getCreditSummary, getTransactions } from '../../src/services/credit-his
 /**
  * SRV-25 크레딧 잔액 · 거래 내역 — 실제 MySQL 에서.
  *
- * 잔액 · 사용액 계산과 원장 페이지 이어 받기는 SQL(서브쿼리 · LEFT JOIN · keyset)이 맞아야 해서
- * DB 테스트로 확인해요. CI 는 MySQL 8.0 을 띄우고 이 파일을 돌려요.
+ * 잔액 · 사용액 계산과 원장 + 승인 전 충전 요청을 합친 페이지 이어 받기는 SQL(UNION · LEFT JOIN ·
+ * keyset)이 맞아야 해서 DB 테스트로 확인해요. CI 는 MySQL 8.0 을 띄우고 이 파일을 돌려요.
  */
 
 const created = {
@@ -53,6 +53,7 @@ async function addLedger(row: {
   entryType: 'charge' | 'payment' | 'refund' | 'adjustment';
   amount: number;
   balanceAfter: number;
+  createdAt?: Date;
   chargeRequestId?: number;
   paymentId?: number;
   paymentRefundId?: number;
@@ -64,6 +65,7 @@ async function addLedger(row: {
     entry_type: row.entryType,
     amount: row.amount,
     balance_after: row.balanceAfter,
+    created_at: row.createdAt ?? new Date(),
     charge_request_id: row.chargeRequestId ?? null,
     payment_id: row.paymentId ?? null,
     payment_refund_id: row.paymentRefundId ?? null,
@@ -121,7 +123,8 @@ async function addPaymentItem(
 async function createChargeRequest(
   userId: number,
   amount: number,
-  status: 'pending' | 'approved' | 'needs_review',
+  status: 'pending' | 'approved' | 'rejected' | 'needs_review',
+  createdAt: Date,
 ): Promise<number> {
   const id = await insert('charge_requests', {
     user_id: userId,
@@ -131,7 +134,9 @@ async function createChargeRequest(
     status,
     depositor_name: '2205 이재원',
     depositor_name_normalized: '2205이재원',
-    approved_at: status === 'approved' ? new Date('2027-11-20T01:01:00.000Z') : null,
+    created_at: createdAt,
+    approved_at: status === 'approved' ? new Date('2027-11-20T09:10:00.000Z') : null,
+    rejected_at: status === 'rejected' ? new Date('2027-11-20T09:10:00.000Z') : null,
   });
   created.chargeRequestIds.push(id);
   return id;
@@ -147,14 +152,13 @@ async function markRefunded(paymentId: number): Promise<number> {
   return id;
 }
 
-/** 테스트 기준 사용자 · 부스 · 관리자 · 입금 계좌 · 원장 5줄을 만들어요. */
+/** 테스트 기준 사용자 · 부스 · 관리자 · 입금 계좌 · 원장 5줄 · 충전 요청 4줄을 만들어요. */
 let userId: number;
 let otherUserId: number;
-let chargeEntryId: number;
-let paymentEntryId: number;
 let adjustmentEntryId: number;
-let refundEntryId: number;
-let secondPaymentEntryId: number;
+
+/** 시각을 고정한 기준 (UTC). 최신 순서를 흔들리지 않게 해요. */
+const at = (hhmmss: string): Date => new Date(`2027-11-20T${hhmmss}.000Z`);
 
 beforeAll(async () => {
   adminId = await insert('admin_accounts', {
@@ -191,29 +195,30 @@ beforeAll(async () => {
   // 잔액 3000 이 되는 순서: 충전 +10000 → 결제1 -3500 → 조정 -5000 → 환불1 +3500 → 결제2 -2000
   userId = await createUser(3000);
 
-  const chargeRequestId = await createChargeRequest(userId, 10000, 'approved');
-  // 아직 처리 중인 충전 (승인 전) — pendingChargeAmount 에만 들어가요.
-  await createChargeRequest(userId, 1000, 'pending');
-  await createChargeRequest(userId, 2000, 'needs_review');
-  // 승인된 충전은 대기 금액에서 빠져요.
-  await createChargeRequest(userId, 5000, 'approved');
+  const chargeRequestId = await createChargeRequest(userId, 10000, 'approved', at('08:00:00'));
+  // 승인 전 충전 요청 — 원장 행이 없어서 거래 내역이 충전 요청에서 직접 읽어요.
+  await createChargeRequest(userId, 1000, 'pending', at('07:30:00'));
+  await createChargeRequest(userId, 2000, 'needs_review', at('07:00:00'));
+  await createChargeRequest(userId, 4000, 'rejected', at('06:30:00'));
 
-  chargeEntryId = await addLedger({
+  await addLedger({
     userId,
     entryType: 'charge',
     amount: 10000,
     balanceAfter: 10000,
+    createdAt: at('08:00:00'),
     chargeRequestId,
   });
 
   const paymentId = await createPayment(userId, 3500);
   await addPaymentItem(paymentId, 1, '로제떡볶이', 2000, 1);
   await addPaymentItem(paymentId, 2, '주먹밥', 1500, 1);
-  paymentEntryId = await addLedger({
+  await addLedger({
     userId,
     entryType: 'payment',
     amount: -3500,
     balanceAfter: 6500,
+    createdAt: at('08:30:00'),
     paymentId,
   });
 
@@ -222,26 +227,29 @@ beforeAll(async () => {
     entryType: 'adjustment',
     amount: -5000,
     balanceAfter: 1500,
+    createdAt: at('09:00:00'),
     adjustedByAdminId: adminId,
     reason: '같은 입금으로 두 번 승인된 충전 정정',
   });
 
   const refundId = await markRefunded(paymentId);
-  refundEntryId = await addLedger({
+  await addLedger({
     userId,
     entryType: 'refund',
     amount: 3500,
     balanceAfter: 5000,
+    createdAt: at('09:30:00'),
     paymentRefundId: refundId,
   });
 
   const secondPaymentId = await createPayment(userId, 2000);
   await addPaymentItem(secondPaymentId, 1, '치즈 타코야끼 6알', 2000, 1);
-  secondPaymentEntryId = await addLedger({
+  await addLedger({
     userId,
     entryType: 'payment',
     amount: -2000,
     balanceAfter: 3000,
+    createdAt: at('10:00:00'),
     paymentId: secondPaymentId,
   });
 
@@ -282,7 +290,7 @@ describe('GET /me/credit (DB)', () => {
     expect(summary.balance).toBe(3000);
     // 결제 3500 + 2000 = 5500 에서 환불 3500 을 뺀 2000. (조정은 쓴 돈이 아니에요)
     expect(summary.used).toBe(2000);
-    // pending 1000 + needs_review 2000. 승인된 충전은 빼요.
+    // pending 1000 + needs_review 2000. 승인 · 반려된 요청은 빼요.
     expect(summary.pendingChargeAmount).toBe(3000);
     expect(Number.isNaN(Date.parse(summary.asOf))).toBe(false);
   });
@@ -301,7 +309,7 @@ describe('GET /me/credit (DB)', () => {
 });
 
 describe('GET /transactions (DB)', () => {
-  it('최신 순으로 원장을 그대로 돌려주고, 결제 · 환불 · 조정 · 충전 모양을 맞춘다', async () => {
+  it('원장과 승인 전 충전 요청을 (시각, id) 최신 순으로 합치고 첫 페이지에 합계를 넣는다', async () => {
     const page = await getTransactions({ userId, limit: 30 });
 
     expect(page.nextCursor).toBeNull();
@@ -311,9 +319,26 @@ describe('GET /transactions (DB)', () => {
       `adjustment-${adjustmentEntryId}`,
       `payment-${created.paymentIds[0]}`,
       `charge-${created.chargeRequestIds[0]}`,
+      `charge-${created.chargeRequestIds[1]}`,
+      `charge-${created.chargeRequestIds[2]}`,
+      `charge-${created.chargeRequestIds[3]}`,
     ]);
 
-    const [secondPayment, refund, adjustment, firstPayment, charge] = page.items;
+    // 승인된 충전은 원장 한 줄로만 나와요. (충전 요청과 겹치지 않아요)
+    expect(
+      page.items.filter((item) => item.id === `charge-${created.chargeRequestIds[0]}`),
+    ).toHaveLength(1);
+
+    const [
+      secondPayment,
+      refund,
+      adjustment,
+      firstPayment,
+      charge,
+      pending,
+      needsReview,
+      rejected,
+    ] = page.items;
 
     expect(secondPayment).toMatchObject({
       type: 'purchase',
@@ -329,7 +354,8 @@ describe('GET /transactions (DB)', () => {
       subtitle: '로제떡볶이 외 1개 환불',
       status: 'completed',
       amount: 3500,
-      refId: created.refundIds[0],
+      // 환불 행 id 가 아니라 원래 결제 id 예요.
+      refId: created.paymentIds[0],
     });
     expect(adjustment).toMatchObject({
       type: 'adjustment',
@@ -354,67 +380,108 @@ describe('GET /transactions (DB)', () => {
       amount: 10000,
     });
 
-    // 목록의 금액을 모두 더하면 잔액과 같아요. (원장 사슬)
-    expect(page.items.reduce((sum, item) => sum + item.amount, 0)).toBe(3000);
+    // 승인 전 충전 요청도 상태 · 금액을 볼 수 있어요.
+    expect(pending).toMatchObject({ type: 'charge', status: 'pending', amount: 1000 });
+    expect(needsReview).toMatchObject({ type: 'charge', status: 'needs_review', amount: 2000 });
+    expect(rejected).toMatchObject({ type: 'charge', status: 'rejected', amount: 4000 });
 
-    // 다른 회원의 항목은 섞이지 않아요.
-    expect(page.items.some((item) => item.id.startsWith('charge-') && item.amount === 1000)).toBe(
-      false,
-    );
+    // 첫 페이지 합계: 승인된 충전 10000, 결제 5500 − 환불 3500 = 2000
+    expect(page.summary).toEqual({ chargeTotal: 10000, useTotal: 2000 });
   });
 
-  it('type 필터는 그 종류만 돌려준다 (purchase 는 결제만, 환불은 refund)', async () => {
+  it('type=purchase 는 결제와 환불을 함께 돌려준다', async () => {
     const purchases = await getTransactions({ userId, limit: 30, type: 'purchase' });
-    expect(purchases.items.map((item) => item.amount)).toEqual([-2000, -3500]);
-    expect(purchases.items.every((item) => item.type === 'purchase')).toBe(true);
 
-    const refunds = await getTransactions({ userId, limit: 30, type: 'refund' });
-    expect(refunds.items).toHaveLength(1);
-    expect(refunds.items[0].id).toBe(`refund-${created.refundIds[0]}`);
+    expect(purchases.items.map((item) => [item.type, item.amount])).toEqual([
+      ['purchase', -2000],
+      ['refund', 3500],
+      ['purchase', -3500],
+    ]);
+    // 첫 페이지라 합계가 붙어요.
+    expect(purchases.summary).toEqual({ chargeTotal: 10000, useTotal: 2000 });
+  });
 
+  it('type=charge 는 승인된 충전과 승인 전 요청을 함께 돌려준다', async () => {
     const charges = await getTransactions({ userId, limit: 30, type: 'charge' });
-    expect(charges.items).toHaveLength(1);
-    expect(charges.items[0].amount).toBe(10000);
 
-    const adjustments = await getTransactions({ userId, limit: 30, type: 'adjustment' });
-    expect(adjustments.items).toHaveLength(1);
-    expect(adjustments.items[0].refId).toBe(adjustmentEntryId);
+    expect(charges.items.map((item) => item.status)).toEqual([
+      'approved',
+      'pending',
+      'needs_review',
+      'rejected',
+    ]);
+    expect(charges.items.every((item) => item.type === 'charge')).toBe(true);
   });
 
   it('cursor 로 다음 페이지를 이어 받고, 빠지거나 겹치는 줄이 없다', async () => {
-    const first = await getTransactions({ userId, limit: 2 });
-    expect(first.items).toHaveLength(2);
-    expect(first.items.map((item) => item.id)).toEqual([
-      `payment-${created.paymentIds[1]}`,
-      `refund-${created.refundIds[0]}`,
-    ]);
-    expect(first.nextCursor).toBe(String(refundEntryId));
+    const all = await getTransactions({ userId, limit: 30 });
 
-    const second = await getTransactions({ userId, limit: 2, cursor: first.nextCursor ?? '' });
-    expect(second.items.map((item) => item.id)).toEqual([
-      `adjustment-${adjustmentEntryId}`,
-      `payment-${created.paymentIds[0]}`,
-    ]);
-    expect(second.nextCursor).toBe(String(paymentEntryId));
+    const first = await getTransactions({ userId, limit: 3 });
+    expect(first.items.map((item) => item.id)).toEqual(
+      all.items.slice(0, 3).map((item) => item.id),
+    );
+    expect(first.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
+    // 다음 페이지는 합계를 다시 세지 않아요.
+    expect(first.summary).toEqual({ chargeTotal: 10000, useTotal: 2000 });
 
-    const third = await getTransactions({ userId, limit: 2, cursor: second.nextCursor ?? '' });
-    expect(third.items.map((item) => item.id)).toEqual([`charge-${created.chargeRequestIds[0]}`]);
-    // 마지막 페이지라 다음 cursor 가 없어요.
+    const second = await getTransactions({
+      userId,
+      limit: 3,
+      cursor: first.nextCursor ?? '',
+    });
+    expect(second.items.map((item) => item.id)).toEqual(
+      all.items.slice(3, 6).map((item) => item.id),
+    );
+    expect(second.summary).toBeNull();
+
+    const third = await getTransactions({ userId, limit: 3, cursor: second.nextCursor ?? '' });
+    expect(third.items.map((item) => item.id)).toEqual(all.items.slice(6).map((item) => item.id));
     expect(third.nextCursor).toBeNull();
 
     // 세 페이지를 이어 붙이면 처음 한 번에 읽은 목록과 같아요.
-    const all = await getTransactions({ userId, limit: 30 });
     expect([...first.items, ...second.items, ...third.items]).toEqual(all.items);
+    expect(all.items.map((item) => item.occurredAt)).toEqual(
+      [...all.items]
+        .map((item) => item.occurredAt)
+        .sort()
+        .reverse(),
+    );
+  });
 
-    // 원장 id 순서(최신 순)로 내려와요.
-    const ledgerIds = [
-      secondPaymentEntryId,
-      refundEntryId,
-      adjustmentEntryId,
-      paymentEntryId,
-      chargeEntryId,
-    ];
-    expect(ledgerIds).toEqual([...ledgerIds].sort((a, b) => b - a));
+  it('같은 시각에 원장과 충전 요청이 섞여도 cursor 가 줄을 빠뜨리거나 겹치지 않는다', async () => {
+    const tieUserId = await createUser(1000);
+    const sameTime = at('05:00:00');
+
+    const ledgerId = await addLedger({
+      userId: tieUserId,
+      entryType: 'charge',
+      amount: 1000,
+      balanceAfter: 1000,
+      createdAt: sameTime,
+    });
+    const requestId = await createChargeRequest(tieUserId, 500, 'pending', sameTime);
+
+    const page = await getTransactions({ userId: tieUserId, limit: 30 });
+    expect(page.items).toHaveLength(2);
+    expect([...page.items.map((item) => item.occurredAt)]).toEqual([
+      sameTime.toISOString(),
+      sameTime.toISOString(),
+    ]);
+
+    // 한 줄씩 끊어 읽어도 두 줄이 한 번씩만 나와요.
+    const first = await getTransactions({ userId: tieUserId, limit: 1 });
+    const second = await getTransactions({
+      userId: tieUserId,
+      limit: 1,
+      cursor: first.nextCursor ?? '',
+    });
+
+    expect([...first.items, ...second.items]).toEqual(page.items);
+    expect(second.nextCursor).toBeNull();
+    // 두 출처가 모두 한 번씩 나와요. (같은 시각이면 출처 id 가 큰 줄이 먼저)
+    expect(new Set([...first.items, ...second.items].map((item) => item.refId))).toEqual(
+      new Set([ledgerId, requestId]),
+    );
   });
 
   it('지운 원장 항목은 보이지 않는다', async () => {
@@ -460,5 +527,6 @@ describe('GET /transactions (DB)', () => {
       title: '3-1 로제떡볶이',
       subtitle: null,
     });
+    expect(page.summary).toEqual({ chargeTotal: 0, useTotal: 1000 });
   });
 });

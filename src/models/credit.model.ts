@@ -70,6 +70,21 @@ export interface CreditSummary {
 export const TRANSACTION_TYPES = ['charge', 'purchase', 'refund', 'adjustment'] as const;
 export type TransactionType = (typeof TRANSACTION_TYPES)[number];
 
+/**
+ * `GET /transactions` 의 `type` 필터 (API 문서)
+ *
+ * - `charge`   : 충전 (승인된 충전 + 승인 전 요청 `pending` · `needs_review` · `rejected`)
+ * - `purchase` : 구매 탭 — 결제와 **환불**을 함께 돌려줘요. (환불은 `type: "refund"` 인 항목이에요)
+ *
+ * 조정(`adjustment`)은 필터로 고를 수 없고, `type` 을 안 보낸 전체 목록에만 나와요.
+ */
+export const TRANSACTION_FILTER_TYPES = ['charge', 'purchase'] as const;
+export type TransactionFilterType = (typeof TRANSACTION_FILTER_TYPES)[number];
+
+/** 한 줄의 출처: 원장(`credit_ledger_entries`) 또는 승인 전 충전 요청(`charge_requests`) */
+export const TRANSACTION_SOURCES = ['ledger', 'charge_request'] as const;
+export type TransactionSource = (typeof TRANSACTION_SOURCES)[number];
+
 /** GET /transactions 한 줄 */
 export interface CreditTransaction {
   /** 종류와 출처 id 를 붙인 값 (예: payment-5702 · charge-498 · adjustment-12) */
@@ -85,15 +100,80 @@ export interface CreditTransaction {
   status: string;
   /** 부호가 있는 변동 금액 (충전 · 환불 +, 결제 −, 조정은 + 또는 −) */
   amount: number;
-  /** 원장이 가리키는 출처 id (충전 요청 · 결제 · 환불 id, 조정은 원장 id) */
+  /** 출처 id — 충전 요청 id · 결제 id (환불은 **원래 결제 id**) · 조정은 원장 id */
   refId: number;
 }
 
 /** GET /transactions 응답: 최신 순 한 페이지 */
 export interface CreditTransactionPage {
   items: CreditTransaction[];
+  /** 첫 페이지에만 넣어요. 다음 페이지는 `null` 이에요. */
+  summary: TransactionSummary | null;
   /** 다음 페이지가 있으면 그 cursor, 없으면 null. 앱은 이 값을 `?cursor=` 로 그대로 보내요. */
   nextCursor: string | null;
+}
+
+/**
+ * 첫 페이지의 합계 (API 문서 `TransactionSummary`)
+ *
+ * - `chargeTotal`: 승인된 충전의 합계
+ * - `useTotal`: 결제 − 환불 (지금까지 쓴 크레딧)
+ *
+ * 조정과 승인 전 충전 요청은 넣지 않아요.
+ */
+export interface TransactionSummary {
+  chargeTotal: number;
+  useTotal: number;
+}
+
+/** 다음 페이지를 찾는 기준: (발생 시각, 출처 id) 와 출처 */
+export interface TransactionCursor {
+  /** ISO 8601 (밀리초까지) */
+  occurredAt: string;
+  /** 원장 id 또는 충전 요청 id */
+  id: number;
+  source: TransactionSource;
+}
+
+/** cursor 오류 문구 (400 VALIDATION_FAILED 의 fields.cursor) */
+export const INVALID_CURSOR_MESSAGE = 'cursor 는 nextCursor 값을 그대로 보내 주세요.';
+
+/**
+ * cursor → base64url 문자열. `{ t: occurredAt, i: id, s: source }` 를 담아요.
+ * 같은 시각의 두 건도 id · 출처까지 담아서 다음 페이지가 빠지거나 겹치지 않아요.
+ */
+export function encodeTransactionCursor(cursor: TransactionCursor): string {
+  return Buffer.from(
+    JSON.stringify({ t: cursor.occurredAt, i: cursor.id, s: cursor.source }),
+  ).toString('base64url');
+}
+
+/** base64url cursor → 기준. 모양이 틀리거나 값이 이상하면 null 이에요. */
+export function decodeTransactionCursor(value: string): TransactionCursor | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (typeof parsed !== 'object' || parsed === null) {
+    return null;
+  }
+
+  const { t, i, s } = parsed as { t?: unknown; i?: unknown; s?: unknown };
+
+  if (typeof t !== 'string' || Number.isNaN(Date.parse(t))) {
+    return null;
+  }
+  if (typeof i !== 'number' || !Number.isSafeInteger(i) || i <= 0) {
+    return null;
+  }
+  if (typeof s !== 'string' || !(TRANSACTION_SOURCES as readonly string[]).includes(s)) {
+    return null;
+  }
+
+  return { occurredAt: new Date(t).toISOString(), id: i, source: s as TransactionSource };
 }
 
 /** 한 번에 돌려주는 최대 개수 (쿼리 limit 상한) */
@@ -105,14 +185,14 @@ export const TRANSACTIONS_DEFAULT_LIMIT = 30;
 /**
  * GET /transactions 쿼리
  *
- * - type: 종류 필터 (charge · purchase · refund · adjustment). 없으면 전부예요.
+ * - type: 종류 필터 (`charge` · `purchase`). 없으면 전부예요. `purchase` 에는 환불도 들어가요.
  * - limit: 한 페이지 개수 (1~100, 기본 30)
- * - cursor: 앞 페이지 응답의 nextCursor 를 그대로 보내요. (원장 id 라서 시간이 같아도 빠지거나 겹치지 않아요)
+ * - cursor: 앞 페이지 응답의 nextCursor 를 그대로 보내요. ((시각, id) 를 담은 base64url)
  */
 export const transactionsQuery = z.object({
   type: z
-    .enum(TRANSACTION_TYPES, {
-      error: 'type 은 charge · purchase · refund · adjustment 중 하나로 보내 주세요.',
+    .enum(TRANSACTION_FILTER_TYPES, {
+      error: 'type 은 charge · purchase 중 하나로 보내 주세요.',
     })
     .optional(),
   limit: z.coerce
@@ -125,9 +205,12 @@ export const transactionsQuery = z.object({
   cursor: z.preprocess(
     (value) => (value === '' ? undefined : value),
     z
-      .string({ error: 'cursor 는 nextCursor 값을 그대로 보내 주세요.' })
+      .string({ error: INVALID_CURSOR_MESSAGE })
       .trim()
-      .regex(/^[1-9]\d*$/, 'cursor 는 nextCursor 값을 그대로 보내 주세요.')
+      .regex(/^[A-Za-z0-9_-]+$/, INVALID_CURSOR_MESSAGE)
+      .refine((value) => decodeTransactionCursor(value) !== null, {
+        error: INVALID_CURSOR_MESSAGE,
+      })
       .optional(),
   ),
 });

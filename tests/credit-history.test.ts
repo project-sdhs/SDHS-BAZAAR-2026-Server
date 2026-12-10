@@ -4,10 +4,11 @@ import type { Response } from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.js';
-import type {
-  CreditSummary,
-  CreditTransaction,
-  CreditTransactionPage,
+import {
+  encodeTransactionCursor,
+  type CreditSummary,
+  type CreditTransaction,
+  type CreditTransactionPage,
 } from '../src/models/credit.model.js';
 import type { User } from '../src/models/user.model.js';
 import type { CreditSummaryRow } from '../src/repositories/credit.repository.js';
@@ -19,6 +20,7 @@ const fakeUsers = vi.hoisted(() => ({ findById: vi.fn() }));
 const fakeCredit = vi.hoisted(() => ({
   findCreditSummary: vi.fn(),
   findCreditTransactions: vi.fn(),
+  findCreditTransactionSummary: vi.fn(),
 }));
 const fakePublicSettings = vi.hoisted(() => ({ getPublicSettings: vi.fn() }));
 
@@ -84,13 +86,15 @@ function summary(overrides: Partial<CreditSummaryRow> = {}): CreditSummaryRow {
 /** 원장 한 줄 (기본값은 결제) */
 function row(overrides: Partial<CreditTransactionRow> = {}): CreditTransactionRow {
   return {
-    id: 5702,
+    source: 'ledger',
+    sourceId: 5702,
     entryType: 'payment',
     amount: -3500,
     occurredAt: '2026-10-23T02:41:10.000Z',
     chargeRequestId: null,
     paymentId: 5702,
     paymentRefundId: null,
+    refundPaymentId: null,
     reason: null,
     chargeStatus: null,
     depositorName: null,
@@ -130,6 +134,7 @@ beforeEach(() => {
   fakePublicSettings.getPublicSettings.mockResolvedValue(publicSettings());
   fakeCredit.findCreditSummary.mockResolvedValue(summary());
   fakeCredit.findCreditTransactions.mockResolvedValue([row()]);
+  fakeCredit.findCreditTransactionSummary.mockResolvedValue({ chargeTotal: 10000, useTotal: 2000 });
 });
 
 afterEach(() => {
@@ -202,11 +207,11 @@ describe('GET /me/credit', () => {
 });
 
 describe('GET /transactions', () => {
-  it('원장을 결제 · 조정 · 충전 순서로 API 모양에 맞춰 돌려준다', async () => {
+  it('원장과 승인 전 충전 요청을 API 모양에 맞춰 돌려주고, 첫 페이지에 합계를 넣는다', async () => {
     fakeCredit.findCreditTransactions.mockResolvedValue([
       row(),
       row({
-        id: 12,
+        sourceId: 12,
         entryType: 'adjustment',
         amount: -5000,
         occurredAt: '2026-10-23T02:20:00.000Z',
@@ -218,12 +223,27 @@ describe('GET /transactions', () => {
         reason: '같은 입금으로 두 번 승인된 충전 정정',
       }),
       row({
-        id: 498,
+        sourceId: 498,
         entryType: 'charge',
         amount: 10000,
         occurredAt: '2026-10-23T02:05:00.000Z',
         chargeRequestId: 498,
         chargeStatus: 'approved',
+        depositorName: '2205 이재원',
+        paymentId: null,
+        paymentStatus: null,
+        boothName: null,
+        firstMenuName: null,
+        itemCount: 0,
+      }),
+      row({
+        source: 'charge_request',
+        sourceId: 499,
+        entryType: null,
+        amount: 2000,
+        occurredAt: '2026-10-23T01:50:00.000Z',
+        chargeRequestId: 499,
+        chargeStatus: 'needs_review',
         depositorName: '2205 이재원',
         paymentId: null,
         paymentStatus: null,
@@ -270,26 +290,41 @@ describe('GET /transactions', () => {
           amount: 10000,
           refId: 498,
         },
+        {
+          id: 'charge-499',
+          type: 'charge',
+          title: '크레딧 충전',
+          subtitle: '입금자명 2205 이재원',
+          occurredAt: '2026-10-23T01:50:00.000Z',
+          // 승인 전 충전 요청도 상태가 그대로 보여요.
+          status: 'needs_review',
+          amount: 2000,
+          refId: 499,
+        },
       ],
+      summary: { chargeTotal: 10000, useTotal: 2000 },
       nextCursor: null,
     });
 
     // limit 을 안 보내면 기본 30 이고, '더 있는지' 알려고 한 줄 더 읽어요.
     expect(fakeCredit.findCreditTransactions).toHaveBeenCalledWith(1042, {
       entryTypes: undefined,
-      beforeId: undefined,
+      includeChargeRequests: true,
+      cursor: undefined,
       limit: 31,
     });
+    expect(fakeCredit.findCreditTransactionSummary).toHaveBeenCalledWith(1042);
   });
 
-  it('환불은 부스 이름과 메뉴 요약으로 보여 주고 상태는 completed', async () => {
+  it('환불은 원래 결제 id 를 refId 로 보내고, 부스 이름 · 메뉴 요약으로 보여 준다', async () => {
     fakeCredit.findCreditTransactions.mockResolvedValue([
       row({
-        id: 900,
+        sourceId: 900,
         entryType: 'refund',
         amount: 3500,
         paymentId: null,
         paymentRefundId: 88,
+        refundPaymentId: 5702,
         itemCount: 1,
         firstMenuName: '로제떡볶이',
         paymentStatus: 'refunded',
@@ -310,14 +345,15 @@ describe('GET /transactions', () => {
       occurredAt: '2026-10-23T02:41:10.000Z',
       status: 'completed',
       amount: 3500,
-      refId: 88,
+      // 환불 행 id 가 아니라 결제 상세를 열 수 있는 결제 id 예요.
+      refId: 5702,
     });
   });
 
   it('메뉴가 한 가지면 "외 N개" 를 붙이지 않고, 이름을 못 찾으면 null', async () => {
     fakeCredit.findCreditTransactions.mockResolvedValue([
-      row({ id: 1, firstMenuName: '타코야끼 8알', itemCount: 1 }),
-      row({ id: 2, boothName: null, firstMenuName: null, itemCount: 0 }),
+      row({ sourceId: 1, firstMenuName: '타코야끼 8알', itemCount: 1 }),
+      row({ sourceId: 2, boothName: null, firstMenuName: null, itemCount: 0 }),
     ]);
 
     const res = await request(app)
@@ -332,50 +368,55 @@ describe('GET /transactions', () => {
     expect(items[1].subtitle).toBeNull();
   });
 
-  it('type 필터는 원장 종류로 바꿔서 조회한다 (purchase → payment)', async () => {
+  it('type 필터는 charge · purchase 만 받고, purchase 는 환불까지 함께 조회한다', async () => {
     const token = await signToken();
 
     await request(app).get('/transactions?type=purchase').set('Authorization', `Bearer ${token}`);
     expect(fakeCredit.findCreditTransactions).toHaveBeenLastCalledWith(1042, {
-      entryTypes: ['payment'],
-      beforeId: undefined,
+      entryTypes: ['payment', 'refund'],
+      includeChargeRequests: false,
+      cursor: undefined,
       limit: 31,
     });
 
     await request(app).get('/transactions?type=charge').set('Authorization', `Bearer ${token}`);
     expect(fakeCredit.findCreditTransactions).toHaveBeenLastCalledWith(1042, {
       entryTypes: ['charge'],
-      beforeId: undefined,
-      limit: 31,
-    });
-
-    await request(app).get('/transactions?type=adjustment').set('Authorization', `Bearer ${token}`);
-    expect(fakeCredit.findCreditTransactions).toHaveBeenLastCalledWith(1042, {
-      entryTypes: ['adjustment'],
-      beforeId: undefined,
+      includeChargeRequests: true,
+      cursor: undefined,
       limit: 31,
     });
   });
 
-  it('limit 과 cursor 를 그대로 다음 조회에 쓴다', async () => {
+  it('cursor 는 base64url 로 디코드해 (시각, id) 다음 조회에 쓰고, 다음 페이지는 summary: null', async () => {
+    const cursor = encodeTransactionCursor({
+      occurredAt: '2026-10-23T02:41:10.000Z',
+      id: 20,
+      source: 'ledger',
+    });
+
     const res = await request(app)
-      .get('/transactions?limit=2&cursor=5700')
+      .get(`/transactions?limit=2&cursor=${cursor}`)
       .set('Authorization', `Bearer ${await signToken()}`);
 
     expect(res.status).toBe(200);
     expect(fakeCredit.findCreditTransactions).toHaveBeenCalledWith(1042, {
       entryTypes: undefined,
-      beforeId: 5700,
+      includeChargeRequests: true,
+      cursor: { occurredAt: '2026-10-23T02:41:10.000Z', id: 20, source: 'ledger' },
       limit: 3,
     });
+    // 첫 페이지가 아니라서 합계를 다시 세지 않아요.
+    expect(fakeCredit.findCreditTransactionSummary).not.toHaveBeenCalled();
+    expect(bodyOf<CreditTransactionPage>(res).summary).toBeNull();
   });
 
-  it('더 읽을 줄이 있으면 마지막 원장 id 를 nextCursor 로 돌려준다', async () => {
+  it('더 읽을 줄이 있으면 마지막 줄의 (시각, id) 를 base64url nextCursor 로 돌려준다', async () => {
     // limit 2 인데 3줄이 왔어요 → 한 페이지는 2줄, 다음 페이지가 있어요.
     fakeCredit.findCreditTransactions.mockResolvedValue([
-      row({ id: 30, paymentId: 30 }),
-      row({ id: 20, paymentId: 20 }),
-      row({ id: 10, paymentId: 10 }),
+      row({ sourceId: 30, paymentId: 30, occurredAt: '2026-10-23T03:00:00.000Z' }),
+      row({ sourceId: 20, paymentId: 20, occurredAt: '2026-10-23T02:00:00.000Z' }),
+      row({ sourceId: 10, paymentId: 10, occurredAt: '2026-10-23T01:00:00.000Z' }),
     ]);
 
     const res = await request(app)
@@ -388,13 +429,22 @@ describe('GET /transactions', () => {
       'payment-20',
     ]);
     expect(page.items).toHaveLength(2);
-    expect(page.nextCursor).toBe('20');
+    expect(page.summary).toEqual({ chargeTotal: 10000, useTotal: 2000 });
+    expect(page.nextCursor).toBe(
+      encodeTransactionCursor({
+        occurredAt: '2026-10-23T02:00:00.000Z',
+        id: 20,
+        source: 'ledger',
+      }),
+    );
+    // 앱은 이 값을 그대로 다시 보내요.
+    expect(page.nextCursor).toMatch(/^[A-Za-z0-9_-]+$/);
   });
 
   it('다음 페이지가 없으면 nextCursor 는 null', async () => {
     fakeCredit.findCreditTransactions.mockResolvedValue([
-      row({ id: 30, paymentId: 30 }),
-      row({ id: 20, paymentId: 20 }),
+      row({ sourceId: 30, paymentId: 30 }),
+      row({ sourceId: 20, paymentId: 20 }),
     ]);
 
     const res = await request(app)
@@ -408,12 +458,12 @@ describe('GET /transactions', () => {
     const token = await signToken();
 
     const badType = await request(app)
-      .get('/transactions?type=refunded')
+      .get('/transactions?type=refund')
       .set('Authorization', `Bearer ${token}`);
     expect(badType.status).toBe(400);
     expect(badType.body).toMatchObject({ code: 'VALIDATION_FAILED' });
     expect(bodyOf<{ fields: Record<string, string> }>(badType).fields.type).toBe(
-      'type 은 charge · purchase · refund · adjustment 중 하나로 보내 주세요.',
+      'type 은 charge · purchase 중 하나로 보내 주세요.',
     );
 
     const tooMany = await request(app)
@@ -429,13 +479,15 @@ describe('GET /transactions', () => {
       .set('Authorization', `Bearer ${token}`);
     expect(zero.status).toBe(400);
 
-    const badCursor = await request(app)
-      .get('/transactions?cursor=payment-5702')
-      .set('Authorization', `Bearer ${token}`);
-    expect(badCursor.status).toBe(400);
-    expect(bodyOf<{ fields: Record<string, string> }>(badCursor).fields.cursor).toBe(
-      'cursor 는 nextCursor 값을 그대로 보내 주세요.',
-    );
+    for (const cursor of ['payment-5702', '5700', 'bm90LWpzb24']) {
+      const badCursor = await request(app)
+        .get(`/transactions?cursor=${cursor}`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(badCursor.status, cursor).toBe(400);
+      expect(bodyOf<{ fields: Record<string, string> }>(badCursor).fields.cursor).toBe(
+        'cursor 는 nextCursor 값을 그대로 보내 주세요.',
+      );
+    }
 
     expect(fakeCredit.findCreditTransactions).not.toHaveBeenCalled();
   });
