@@ -77,6 +77,8 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                             |
 | `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                    |
 | `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                          |
+| `POST /credits/charge`     | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중인 요청이 있으면 `200` 그 요청        |
+| `GET /credits/charge/{id}` | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                    |
 | 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                       |
 | 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                       |
 
@@ -91,6 +93,21 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - `GET /booths/{id}/menus` — `{ id, name, description, price, onSale, sortOrder, imageUrl }` 를 표시 순서대로 돌려줘요. `onSale=true` 면 판매 중인 메뉴만, `onSale=false` 면 판매하지 않는 메뉴만, 없으면 모두 돌려줘요. 그 밖의 값은 `400` `VALIDATION_FAILED` (`fields.onSale`).
 - 숨김(`hidden`) · 삭제(`deleted_at`)된 부스는 두 API 모두 `404` `NOT_FOUND` 예요. 없는 부스와 똑같이 알려 줘요.
 - `:id` 가 숫자가 아니면(`/booths/map` 같은 고정 경로) 이 라우터가 `next('route')` 로 다음 라우터에 넘겨요. 그래서 고정 경로 라우터를 `/:id` 보다 먼저 붙이지 않아도 돼요. 아무 라우터도 받지 않으면 공통 `404` `NOT_FOUND` 예요.
+
+### 충전 요청 · 상태 (SRV-26)
+
+앱 로그인(`Authorization: Bearer <accessToken>`)이 필요하고, 두 API 모두 `requireAppAuth` → `requireAppOpen` 아래에 있어요. 토큰이 없거나 위조면 `401` `UNAUTHORIZED`, 만료면 `401` `TOKEN_EXPIRED`, 앱이 아직 공개되지 않았으면 `503` `APP_NOT_OPEN` 이에요.
+
+- `POST /credits/charge` — 본문 `{ "amount": 10000 }` 과 헤더 `Idempotency-Key`(UUID v4)를 보내요. 새 요청을 만들면 `201`, **이미 처리 중(pending · needs_review)인 요청이 있으면** 새로 만들지 않고 그 요청을 `200` 으로 돌려줘요. (앱은 `200` 이면 "이미 보낸 충전 요청이 있어요"를 보여 줘요)
+  - 응답: `{ "id": 512, "amount": 10000, "status": "pending", "depositorName": "2205 이재원", "depositAccount": { "bank": "예시은행", "accountNo": "000-1234-5678-90", "holder": "디지텍 학생회" }, "reason": null, "requestedAt": "2026-10-23T03:20:00.000Z", "approvedAt": null, "rejectedAt": null }`
+  - `amount` 는 1 이상의 정수여야 하고(아니면 `400` `VALIDATION_FAILED` · `fields.amount`), 설정의 최소 금액(`chargeMin`) · 한 번 최대 금액(`chargeMax`) · 보유 한도(`balanceLimit`: `잔액 + 확인 중인 충전 + 이번 충전`)를 넘으면 같은 `400` 에 이유를 담아 돌려줘요.
+  - `depositorName` 은 설정 규칙으로 만들어요. 재학생은 `{studentNo} {name}` (학번이 곧 입금 코드 · 규칙 17), 그 밖(방문객 · 선생님)은 `{depositCode} {name}` 이고, 입금 코드가 없으면 이때 처음 발급해요(`V0001` ~ `V9999`, `deposit_code_counters`).
+  - `depositAccount` 는 캐시 없이 **지금 설정의 입금 계좌**를 읽어서 응답 · 요청 행(`charge_requests.deposit_account_id`)에 남겨요. 계좌가 나중에 바뀌어도 요청 당시 계좌를 보여 줘요.
+  - 같은 `Idempotency-Key` 는 첫 응답을 그대로 돌려주고(`Idempotent-Replayed: true`), 아직 처리 중이면 `409` `IDEMPOTENCY_IN_PROGRESS`, 같은 키로 다른 요청을 보내면 `422` `VALIDATION_FAILED` 예요. (SRV-11)
+  - 바자회가 끝난 다음 날부터는 `409` `EVENT_ENDED`, 10분에 5번을 넘기면 `429` `RATE_LIMITED` (`Retry-After`) 예요. (SRV-13 · SRV-12)
+  - 요청 한 건은 한 트랜잭션에서 **회원 행을 먼저 잠그고**(`FOR UPDATE`) → 처리 중인 요청 확인 → 금액 한도 확인 → (필요하면) 입금 코드 발급 → `charge_requests` INSERT 순서로 처리해요. 그래서 같은 회원의 요청이 동시에 와도 처리 중인 요청이 둘 생기지 않아요. (queries/08 `MULTIPLE_PENDING_CHARGES`)
+  - `depositor_name_normalized` 는 은행 CSV 와 맞출 때 쓰는 값이라 공백을 모두 지우고 소문자로 저장해요. (`src/utils/depositor-name.ts` — SRV-27 입금 매칭도 같은 규칙을 써요)
+- `GET /credits/charge/{id}` — 내 충전 요청 한 건을 위와 같은 모양으로 돌려줘요. 없거나 다른 사람 요청이면 `404` `NOT_FOUND`, `id` 가 1 이상의 정수가 아니면 `400` `VALIDATION_FAILED` (`fields.id`) 예요.
 
 ### 이미지 정적 서빙
 
