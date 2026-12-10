@@ -9,6 +9,7 @@ import type {
   BoothStaff,
   BoothStaffRole,
   BoothStatus,
+  BoothSummary,
   BoothType,
 } from '../models/booth-detail.model.js';
 import { computeBoothStatus } from '../services/booth-operation.service.js';
@@ -269,7 +270,53 @@ export async function findDetailById(
   return toBoothDetail(row, await findStaff(row.id, row.class_id), now);
 }
 
-/** 앱에 공개하는 부스인지 확인해 그 id 를 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요. */
+function toBoothSummary(row: BoothDetailRow, now: Date): BoothSummary {
+  const detail = toBoothDetail(row, [], now);
+
+  return {
+    id: detail.id,
+    name: detail.name,
+    class: detail.class,
+    category: detail.category,
+    type: detail.type,
+    status: detail.status,
+    location: detail.location,
+    openTime: detail.openTime,
+    closeTime: detail.closeTime,
+    minPrice: detail.minPrice,
+    menuCount: detail.menuCount,
+    imageUrl: detail.imageUrl,
+  };
+}
+
+/**
+ * 앱에 보여 줄 부스 요약 (QR 결제 화면의 `booth` · SRV-28).
+ * 부스 상세와 같은 조회에 운영진만 빼고 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요.
+ */
+export async function findSummaryById(
+  boothId: number,
+  now: Date = new Date(),
+): Promise<BoothSummary | null> {
+  const [rows] = await getPool().execute<BoothDetailRow[]>(
+    `${SELECT_DETAIL}
+     WHERE b.id = ?
+       AND b.deleted_at IS NULL
+       AND b.hidden = FALSE
+     LIMIT 1`,
+    [boothId],
+  );
+
+  const row = rows[0];
+  if (!row) {
+    return null;
+  }
+
+  return toBoothSummary(row, now);
+}
+
+/**
+ * 앱에 보여 주는 부스인지 확인해 그 id 를 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요.
+ */
 export async function findVisibleBoothId(boothId: number): Promise<number | null> {
   const [rows] = await getPool().execute<IdRow[]>(
     `SELECT id

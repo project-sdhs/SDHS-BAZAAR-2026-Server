@@ -85,3 +85,9 @@ export interface BoothMenu {
   sortOrder: number;
   imageUrl: string | null;
 }
+
+/**
+ * 부스 요약: `GET /booths` 의 한 줄 · QR 결제 화면의 `booth` 와 같은 모양이에요.
+ * 부스 상세(SRV-23)에서 `description` · `staff` 를 뺀 것이에요.
+ */
+export type BoothSummary = Omit<BoothDetail, 'description' | 'staff'>;
