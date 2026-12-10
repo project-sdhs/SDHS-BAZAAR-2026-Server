@@ -19,10 +19,14 @@ router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 router.use('/users', usersRouter);
 
+// 반 인원 · 캐셔 지정 · 학생 확인 (SRV-29)
+router.use('/classes', classMemberRouter);
+
 // 부스 (SRV-22 인기 부스)
 // `/popular` 같은 고정 경로는 안전하게 부스 상세(SRV-23)의 `/:id` 보다 먼저 붙여요.
 // (SRV-23 상세는 숫자가 아닌 id 를 `next('route')` 로 넘기니, 순서가 바뀌어도 404 로 가로채지 않아요)
 router.use('/booths', boothPopularRouter);
+import { classMemberRouter } from './class-member.routes.js';
 
 // 지도 (SRV-24)
 // `/map` · `/locations` 는 고정 경로예요. 상세(SRV-23)의 `/:id` 는 `requireAppAuth` 를 먼저
