@@ -12,7 +12,8 @@ import type { ChargeRules } from '../src/repositories/charge.repository.js';
 const fakeCharge = vi.hoisted(() => ({
   findChargeRules: vi.fn(),
   findChargeRequestForUser: vi.fn(),
-  findOpenChargeForUpdate: vi.fn(),
+  findChargeRequestByIdempotencyKeyForUpdate: vi.fn(),
+  findPendingChargeForUpdate: vi.fn(),
   sumOpenChargeAmount: vi.fn(),
   insertChargeRequest: vi.fn(),
   allocateDepositCode: vi.fn(),
@@ -157,7 +158,8 @@ beforeEach(() => {
   fakeUsers.findByIdIncludingDeletedForUpdate.mockResolvedValue(user());
   fakeMembers.findById.mockResolvedValue(member());
   fakeCharge.findChargeRules.mockResolvedValue(rules());
-  fakeCharge.findOpenChargeForUpdate.mockResolvedValue(null);
+  fakeCharge.findChargeRequestByIdempotencyKeyForUpdate.mockResolvedValue(null);
+  fakeCharge.findPendingChargeForUpdate.mockResolvedValue(null);
   fakeCharge.sumOpenChargeAmount.mockResolvedValue(0);
   fakeCharge.insertChargeRequest.mockResolvedValue(512);
   fakeCharge.findChargeRequestForUser.mockResolvedValue(chargeRequest());
@@ -204,8 +206,8 @@ describe('POST /credits/charge', () => {
     );
   });
 
-  it('대기 중인 요청이 있으면 새로 만들지 않고 그 요청을 200 으로 돌려준다', async () => {
-    fakeCharge.findOpenChargeForUpdate.mockResolvedValue(
+  it('대기 중(pending)인 요청이 있으면 새로 만들지 않고 그 요청을 200 으로 돌려준다', async () => {
+    fakeCharge.findPendingChargeForUpdate.mockResolvedValue(
       chargeRequest({ id: 509, amount: 5000, requestedAt: '2026-10-23T03:02:00.000Z' }),
     );
 
@@ -217,6 +219,84 @@ describe('POST /credits/charge', () => {
 
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ id: 509, amount: 5000, status: 'pending' });
+    expect(fakeCharge.insertChargeRequest).not.toHaveBeenCalled();
+    // 같은 키로 보낸 요청이 없을 때만 pending 을 봐요.
+    expect(fakeCharge.findChargeRequestByIdempotencyKeyForUpdate).toHaveBeenCalledWith(
+      expect.anything(),
+      1042,
+      KEY,
+    );
+  });
+
+  it('같은 키 · 같은 금액이면 상태와 상관없이 그 요청을 200 으로 돌려준다 (이미 승인된 요청)', async () => {
+    fakeCharge.findChargeRequestByIdempotencyKeyForUpdate.mockResolvedValue(
+      chargeRequest({
+        id: 512,
+        status: 'approved',
+        approvedAt: '2026-10-23T03:24:10.000Z',
+      }),
+    );
+
+    const res = await request(app)
+      .post('/credits/charge')
+      .set('Authorization', `Bearer ${await signToken()}`)
+      .set('Idempotency-Key', KEY)
+      .send({ amount: 10000 });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id: 512, amount: 10000, status: 'approved' });
+    expect(fakeCharge.findPendingChargeForUpdate).not.toHaveBeenCalled();
+    expect(fakeCharge.insertChargeRequest).not.toHaveBeenCalled();
+  });
+
+  it('같은 키 · 다른 금액이면 422 VALIDATION_FAILED (fields.Idempotency-Key)', async () => {
+    fakeCharge.findChargeRequestByIdempotencyKeyForUpdate.mockResolvedValue(
+      chargeRequest({ id: 512, amount: 5000 }),
+    );
+
+    const res = await request(app)
+      .post('/credits/charge')
+      .set('Authorization', `Bearer ${await signToken()}`)
+      .set('Idempotency-Key', KEY)
+      .send({ amount: 10000 });
+
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({
+      code: 'VALIDATION_FAILED',
+      requestId: anyString,
+    });
+    expect(fieldsOf(res.body)['Idempotency-Key']).toEqual(expect.any(String));
+    expect(fakeCharge.insertChargeRequest).not.toHaveBeenCalled();
+  });
+
+  it('확인 필요(needs_review) 요청은 재사용하지 않고 새 pending 을 만든다', async () => {
+    // needs_review 는 sumOpenChargeAmount(보유 한도 합산)에만 들어오고, 재사용 대상이 아니에요.
+    fakeCharge.sumOpenChargeAmount.mockResolvedValue(5000);
+
+    const res = await request(app)
+      .post('/credits/charge')
+      .set('Authorization', `Bearer ${await signToken()}`)
+      .set('Idempotency-Key', KEY)
+      .send({ amount: 10000 });
+
+    expect(res.status).toBe(201);
+    expect(fakeCharge.findPendingChargeForUpdate).toHaveBeenCalled();
+    expect(fakeCharge.insertChargeRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it('확인 중인 요청 금액도 보유 한도에 더해 한도를 넘으면 400 VALIDATION_FAILED · fields.amount', async () => {
+    fakeUsers.findByIdIncludingDeletedForUpdate.mockResolvedValue(user({ creditBalance: 52000 }));
+    fakeCharge.sumOpenChargeAmount.mockResolvedValue(6000);
+
+    const res = await request(app)
+      .post('/credits/charge')
+      .set('Authorization', `Bearer ${await signToken()}`)
+      .set('Idempotency-Key', KEY)
+      .send({ amount: 5000 });
+
+    // 60,000 − 52,000 − 6,000 = 2,000원까지 가능
+    expect(res.status).toBe(400);
+    expect(fieldsOf(res.body).amount).toBe('보유 한도 때문에 2,000원까지 충전할 수 있어요.');
     expect(fakeCharge.insertChargeRequest).not.toHaveBeenCalled();
   });
 
@@ -246,6 +326,31 @@ describe('POST /credits/charge', () => {
       expect.objectContaining({ depositorName: 'V3071 김하린' }),
     );
     expect(fakeMembers.findById).not.toHaveBeenCalled();
+  });
+
+  it('입금자명 정규화는 공백 · 괄호를 지우고 영문을 대문자로 저장한다 (`V0001 (Test)` → `V0001TEST`)', async () => {
+    fakeUsers.findById.mockResolvedValue(
+      user({ schoolMemberId: null, name: 'Test', depositCode: null }),
+    );
+    fakeUsers.findByIdIncludingDeletedForUpdate.mockResolvedValue(
+      user({ schoolMemberId: null, name: 'Test', depositCode: null }),
+    );
+    fakeCharge.allocateDepositCode.mockResolvedValue('V0001');
+
+    const res = await request(app)
+      .post('/credits/charge')
+      .set('Authorization', `Bearer ${await signToken()}`)
+      .set('Idempotency-Key', KEY)
+      .send({ amount: 10000 });
+
+    expect(res.status).toBe(201);
+    expect(fakeCharge.insertChargeRequest).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        depositorName: 'V0001 Test',
+        depositorNameNormalized: 'V0001TEST',
+      }),
+    );
   });
 
   it('이미 V 코드가 있는 방문객은 새로 발급하지 않는다', async () => {

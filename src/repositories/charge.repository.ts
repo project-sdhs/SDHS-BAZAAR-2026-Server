@@ -49,7 +49,10 @@ export interface NewChargeRequest {
   depositorNameNormalized: string;
 }
 
-/** 처리 중(대기 · 확인 필요)으로 보는 상태 (034 마이그레이션의 status) */
+/** 처리 중(대기 · 확인 필요)으로 보는 상태 (034 마이그레이션의 status)
+ *
+ * 보유 한도 합산에 쓰는 범위예요. 200 으로 재사용하는 대상은 pending 하나뿐이에요. (ERD 규칙 16)
+ */
 const OPEN_STATUSES: readonly ChargeRequestStatus[] = ['pending', 'needs_review'];
 
 interface ChargeRulesRow extends RowDataPacket {
@@ -209,25 +212,55 @@ export async function findChargeRequestForUser(
 }
 
 /**
- * 회원의 처리 중인 충전 요청을 잠그고 찾아요. (없으면 null)
+ * 같은 회원이 같은 Idempotency-Key 로 보낸 요청을 잠그고 찾아요. (없으면 null)
  *
- * 회원 행을 먼저 잠근 뒤 이 함수를 불러요. 그래야 같은 회원의 충전 요청이 동시에 와도
- * 처리 중인 요청이 둘 생기지 않아요. (queries/08 의 MULTIPLE_PENDING_CHARGES 검사)
+ * 상태와 상관없이 먼저 찾아요. ERD 규칙 16: 같은 키 · 같은 금액이면 그 요청을 그대로 돌려주고,
+ * 같은 키에 다른 금액이면 422 예요. Redis 에 저장한 응답이 사라진 뒤 재시도해도
+ * 같은 판단이 나오도록 DB 를 기준으로 봐요.
+ *
+ * 회원 행을 먼저 잠근 뒤 이 함수를 불러요.
  */
-export async function findOpenChargeForUpdate(
+export async function findChargeRequestByIdempotencyKeyForUpdate(
   connection: PoolConnection,
   userId: number,
+  idempotencyKey: string,
 ): Promise<ChargeRequest | null> {
-  const placeholders = OPEN_STATUSES.map(() => '?').join(', ');
   const [rows] = await connection.execute<ChargeRequestRow[]>(
     `${CHARGE_SELECT}
      WHERE cr.user_id = ?
-       AND cr.status IN (${placeholders})
+       AND cr.idempotency_key = ?
        AND cr.deleted_at IS NULL
      ORDER BY cr.id
      LIMIT 1
      FOR UPDATE`,
-    [userId, ...OPEN_STATUSES],
+    [userId, idempotencyKey],
+  );
+
+  return rows[0] ? toChargeRequest(rows[0]) : null;
+}
+
+/**
+ * 회원의 대기 중(pending) 충전 요청을 잠그고 찾아요. (없으면 null)
+ *
+ * ERD 규칙 16: 살아 있는 pending 한 건만 200 으로 재사용해요.
+ * needs_review(확인 필요)는 재사용하지 않아요. 새 요청을 받되 보유 한도에는 더해요.
+ *
+ * 회원 행을 먼저 잠근 뒤 이 함수를 불러요. 그래야 같은 회원의 충전 요청이 동시에 와도
+ * pending 이 둘 생기지 않아요. (queries/08 의 MULTIPLE_PENDING_CHARGES 검사)
+ */
+export async function findPendingChargeForUpdate(
+  connection: PoolConnection,
+  userId: number,
+): Promise<ChargeRequest | null> {
+  const [rows] = await connection.execute<ChargeRequestRow[]>(
+    `${CHARGE_SELECT}
+     WHERE cr.user_id = ?
+       AND cr.status = 'pending'
+       AND cr.deleted_at IS NULL
+     ORDER BY cr.id
+     LIMIT 1
+     FOR UPDATE`,
+    [userId],
   );
 
   return rows[0] ? toChargeRequest(rows[0]) : null;
@@ -237,6 +270,7 @@ export async function findOpenChargeForUpdate(
  * 처리 중인 충전 요청 금액의 합계 (pending · needs_review).
  *
  * 보유 한도(balanceLimit)는 `잔액 + 이 합계 + 이번 충전`으로 확인해요.
+ * 재사용 대상은 pending 뿐이지만, 관리자가 확인 중인 needs_review 도 들어올 돈이라 함께 더해요.
  * 회원 행을 잠근 트랜잭션에서 읽으니, 그 사이에 같은 회원의 요청이 끼어들지 않아요.
  */
 export async function sumOpenChargeAmount(

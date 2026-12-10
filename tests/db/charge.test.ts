@@ -216,7 +216,7 @@ describe('POST /credits/charge (DB)', () => {
     });
   });
 
-  it('처리 중인 요청이 있으면 새로 만들지 않고 같은 요청을 돌려준다 (한 사람 대기 요청 하나)', async () => {
+  it('대기 중(pending)인 요청이 있으면 새로 만들지 않고 같은 요청을 돌려준다 (한 사람 pending 하나)', async () => {
     const { userId } = await createStudent({ studentNo: '2298' });
 
     const first = await createCharge({ userId, amount: 5000, idempotencyKey: uuid() });
@@ -232,6 +232,122 @@ describe('POST /credits/charge (DB)', () => {
       [userId],
     );
     expect(Number(rows[0].count)).toBe(1);
+  });
+
+  it('같은 키로 다시 요청하면 Redis 응답이 사라져도 DB 에서 찾아 같은 요청을 돌려준다 (ERD 규칙 16)', async () => {
+    const { userId } = await createStudent({ studentNo: '2294' });
+    const key = uuid();
+
+    const first = await createCharge({ userId, amount: 7000, idempotencyKey: key });
+    // Redis 에 저장한 응답이 비워진 상황과 같아요 — 서비스가 DB 에서 같은 키를 다시 찾아요.
+    const retried = await createCharge({ userId, amount: 7000, idempotencyKey: key });
+
+    expect(first.created).toBe(true);
+    expect(retried.created).toBe(false);
+    expect(retried.request).toEqual(first.request);
+
+    const [rows] = await getPool().query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS count FROM charge_requests WHERE user_id = ?',
+      [userId],
+    );
+    expect(Number(rows[0].count)).toBe(1);
+  });
+
+  it('같은 키로 다른 금액을 보내면 422 VALIDATION_FAILED 이고 새 요청을 만들지 않는다', async () => {
+    const { userId } = await createStudent({ studentNo: '2293' });
+    const key = uuid();
+
+    await createCharge({ userId, amount: 5000, idempotencyKey: key });
+
+    const error: unknown = await createCharge({
+      userId,
+      amount: 10000,
+      idempotencyKey: key,
+    }).catch((reason: unknown) => reason);
+
+    expect(error).toMatchObject({ status: 422, code: 'VALIDATION_FAILED' });
+    expect((error as { fields?: Record<string, string> }).fields?.['Idempotency-Key']).toEqual(
+      expect.any(String),
+    );
+
+    const [rows] = await getPool().query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS count, CAST(SUM(amount) AS CHAR) AS amount FROM charge_requests WHERE user_id = ?',
+      [userId],
+    );
+    expect(Number(rows[0].count)).toBe(1);
+    expect(rows[0].amount).toBe('5000');
+  });
+
+  it('승인 · 반려된 요청도 같은 키 · 같은 금액이면 그 요청을 돌려준다 (상태와 상관없는 키 조회)', async () => {
+    const { userId } = await createStudent({ studentNo: '2292' });
+    const key = uuid();
+
+    const createdRequest = await createCharge({ userId, amount: 4000, idempotencyKey: key });
+    await getPool().execute(
+      `UPDATE charge_requests
+       SET status = 'approved', approved_at = CURRENT_TIMESTAMP(3)
+       WHERE id = ?`,
+      [createdRequest.request.id],
+    );
+
+    const again = await createCharge({ userId, amount: 4000, idempotencyKey: key });
+
+    expect(again.created).toBe(false);
+    expect(again.request.id).toBe(createdRequest.request.id);
+    expect(again.request.status).toBe('approved');
+    expect(again.request.approvedAt).not.toBeNull();
+
+    // 같은 키에 다른 금액은 승인된 뒤에도 422 예요.
+    await expect(createCharge({ userId, amount: 9000, idempotencyKey: key })).rejects.toMatchObject(
+      { status: 422, code: 'VALIDATION_FAILED' },
+    );
+
+    const [rows] = await getPool().query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS count FROM charge_requests WHERE user_id = ?',
+      [userId],
+    );
+    expect(Number(rows[0].count)).toBe(1);
+  });
+
+  it('확인 필요(needs_review) 요청은 재사용하지 않고 새 pending 을 만들되, 보유 한도에는 더한다', async () => {
+    const { userId } = await createStudent({ studentNo: '2291', creditBalance: 52000 });
+
+    // 잔액 52,000 → 한도 60,000 이라 5,000원까지 가능
+    const reviewing = await createCharge({ userId, amount: 5000, idempotencyKey: uuid() });
+    await getPool().execute(
+      `UPDATE charge_requests
+       SET status = 'needs_review', reason = '30분째 입금이 없어요'
+       WHERE id = ?`,
+      [reviewing.request.id],
+    );
+
+    // 확인 중인 5,000원이 한도에 더해져 60,000 − 52,000 − 5,000 = 3,000원까지 가능해요.
+    await expect(
+      createCharge({ userId, amount: 4000, idempotencyKey: uuid() }),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'VALIDATION_FAILED',
+      fields: { amount: '보유 한도 때문에 3,000원까지 충전할 수 있어요.' },
+    });
+
+    const next = await createCharge({ userId, amount: 3000, idempotencyKey: uuid() });
+
+    expect(next.created).toBe(true);
+    expect(next.request.status).toBe('pending');
+    expect(next.request.id).not.toBe(reviewing.request.id);
+
+    const [rows] = await getPool().query<(RowDataPacket & { status: string; count: number })[]>(
+      `SELECT status, COUNT(*) AS count
+       FROM charge_requests
+       WHERE user_id = ?
+       GROUP BY status
+       ORDER BY status`,
+      [userId],
+    );
+    expect(rows.map((row) => [row.status, Number(row.count)])).toEqual([
+      ['needs_review', 1],
+      ['pending', 1],
+    ]);
   });
 
   it('동시에 온 두 요청도 하나만 만들고 같은 요청을 돌려준다 (회원 행 잠금)', async () => {
