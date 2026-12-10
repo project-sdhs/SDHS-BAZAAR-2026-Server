@@ -63,24 +63,28 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ## API
 
-| 요청                       | 응답                                                                                                                    |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                            |
-| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                             |
-| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                                                       |
-| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                                            |
-| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                           |
-| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                          |
-| `POST /auth/social`        | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양) |
-| `POST /auth/refresh`       | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                |
-| `POST /auth/logout`        | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                       |
-| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                             |
-| `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                    |
-| `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                          |
-| `POST /credits/charge`     | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중인 요청이 있으면 `200` 그 요청        |
-| `GET /credits/charge/{id}` | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                    |
-| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                       |
-| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                       |
+| 요청                       | 응답                                                                                                                                                         |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                                                                 |
+| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                                                                  |
+| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                                                                                            |
+| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                                                                                 |
+| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                                                                |
+| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                                                               |
+| `POST /auth/social`        | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양)                                      |
+| `POST /auth/refresh`       | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                                                     |
+| `POST /auth/logout`        | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                                                            |
+| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                                                                  |
+| `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                                                         |
+| `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                                                               |
+| `GET /booths/map`          | `200` `{ "floorId", "markers": [마커, …] }` · 인증 필요 · `floorId`(선택)로 층을 고르고 `x` · `y` · `myFloorId` 를 보내면 거리 · 도보 시간 포함              |
+| `GET /booths/locations`    | `200` `{ "buildings": [건물, …] }` (건물 → 층 → 구역) · 앱 토큰 또는 백오피스 세션                                                                           |
+| `GET /me/credit`           | `200` `{ "balance": 12400, "used": 17600, "pendingChargeAmount": 0, "asOf": "…" }` · `401` · `503` `APP_NOT_OPEN`                                            |
+| `GET /transactions`        | `?type=charge\|purchase&limit=30&cursor=…` → `200` `{ "items": [거래, …], "summary", "nextCursor" }` · `400`                                                 |
+| `POST /credits/charge`     | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중(pending)인 내 요청이 있으면 `200` 그 요청 · 같은 키에 다른 금액이면 `422` |
+| `GET /credits/charge/{id}` | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                                                         |
+| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
+| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
 
@@ -98,16 +102,37 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 앱 로그인(`Authorization: Bearer <accessToken>`)이 필요하고, 두 API 모두 `requireAppAuth` → `requireAppOpen` 아래에 있어요. 토큰이 없거나 위조면 `401` `UNAUTHORIZED`, 만료면 `401` `TOKEN_EXPIRED`, 앱이 아직 공개되지 않았으면 `503` `APP_NOT_OPEN` 이에요.
 
-- `POST /credits/charge` — 본문 `{ "amount": 10000 }` 과 헤더 `Idempotency-Key`(UUID v4)를 보내요. 새 요청을 만들면 `201`, **이미 처리 중(pending · needs_review)인 요청이 있으면** 새로 만들지 않고 그 요청을 `200` 으로 돌려줘요. (앱은 `200` 이면 "이미 보낸 충전 요청이 있어요"를 보여 줘요)
+- `POST /credits/charge` — 본문 `{ "amount": 10000 }` 과 헤더 `Idempotency-Key`(UUID v4)를 보내요. 새 요청을 만들면 `201`, **아직 입금을 기다리는(pending) 내 요청이 하나 있으면** 새로 만들지 않고 그 요청을 `200` 으로 돌려줘요. (앱은 `200` 이면 "이미 보낸 충전 요청이 있어요"를 보여 줘요)
   - 응답: `{ "id": 512, "amount": 10000, "status": "pending", "depositorName": "2205 이재원", "depositAccount": { "bank": "예시은행", "accountNo": "000-1234-5678-90", "holder": "디지텍 학생회" }, "reason": null, "requestedAt": "2026-10-23T03:20:00.000Z", "approvedAt": null, "rejectedAt": null }`
-  - `amount` 는 1 이상의 정수여야 하고(아니면 `400` `VALIDATION_FAILED` · `fields.amount`), 설정의 최소 금액(`chargeMin`) · 한 번 최대 금액(`chargeMax`) · 보유 한도(`balanceLimit`: `잔액 + 확인 중인 충전 + 이번 충전`)를 넘으면 같은 `400` 에 이유를 담아 돌려줘요.
+  - 같은 `(userId, Idempotency-Key)` 요청이 이미 있으면 **상태와 상관없이** 그 요청을 먼저 찾아요. (ERD 규칙 16) 같은 키 · 같은 금액이면 그 요청을 그대로 `200` 으로 돌려주고(이미 승인 · 반려된 요청도 같아요), 같은 키 · 다른 금액이면 `422` `VALIDATION_FAILED` (`fields['Idempotency-Key']`) 예요. Redis 에 저장한 응답이 사라진 뒤 재시도해도 DB 에서 같은 판단을 해요.
+  - 재사용하는 대상은 **살아 있는 `pending` 한 건**뿐이에요. `needs_review`(확인 필요)는 재사용하지 않고 새 `pending` 을 받을 수 있어요. 다만 `needs_review` 금액도 입금될 돈이라 보유 한도에는 함께 더해요.
+  - `amount` 는 1 이상의 정수여야 하고(아니면 `400` `VALIDATION_FAILED` · `fields.amount`), 설정의 최소 금액(`chargeMin`) · 한 번 최대 금액(`chargeMax`) · 보유 한도(`balanceLimit`: `잔액 + 확인 중인 충전(pending · needs_review) + 이번 충전`)를 넘으면 같은 `400` 에 이유를 담아 돌려줘요.
   - `depositorName` 은 설정 규칙으로 만들어요. 재학생은 `{studentNo} {name}` (학번이 곧 입금 코드 · 규칙 17), 그 밖(방문객 · 선생님)은 `{depositCode} {name}` 이고, 입금 코드가 없으면 이때 처음 발급해요(`V0001` ~ `V9999`, `deposit_code_counters`).
   - `depositAccount` 는 캐시 없이 **지금 설정의 입금 계좌**를 읽어서 응답 · 요청 행(`charge_requests.deposit_account_id`)에 남겨요. 계좌가 나중에 바뀌어도 요청 당시 계좌를 보여 줘요.
   - 같은 `Idempotency-Key` 는 첫 응답을 그대로 돌려주고(`Idempotent-Replayed: true`), 아직 처리 중이면 `409` `IDEMPOTENCY_IN_PROGRESS`, 같은 키로 다른 요청을 보내면 `422` `VALIDATION_FAILED` 예요. (SRV-11)
   - 바자회가 끝난 다음 날부터는 `409` `EVENT_ENDED`, 10분에 5번을 넘기면 `429` `RATE_LIMITED` (`Retry-After`) 예요. (SRV-13 · SRV-12)
-  - 요청 한 건은 한 트랜잭션에서 **회원 행을 먼저 잠그고**(`FOR UPDATE`) → 처리 중인 요청 확인 → 금액 한도 확인 → (필요하면) 입금 코드 발급 → `charge_requests` INSERT 순서로 처리해요. 그래서 같은 회원의 요청이 동시에 와도 처리 중인 요청이 둘 생기지 않아요. (queries/08 `MULTIPLE_PENDING_CHARGES`)
-  - `depositor_name_normalized` 는 은행 CSV 와 맞출 때 쓰는 값이라 공백을 모두 지우고 소문자로 저장해요. (`src/utils/depositor-name.ts` — SRV-27 입금 매칭도 같은 규칙을 써요)
+  - 요청 한 건은 한 트랜잭션에서 **회원 행을 먼저 잠그고**(`FOR UPDATE`) → 같은 `Idempotency-Key` 요청 확인 → `pending` 확인 → 금액 한도 확인 → (필요하면) 입금 코드 발급 → `charge_requests` INSERT 순서로 처리해요. 그래서 같은 회원의 요청이 동시에 와도 `pending` 이 둘 생기지 않아요. (queries/08 `MULTIPLE_PENDING_CHARGES`)
+  - `depositor_name_normalized` 는 은행 CSV 와 맞출 때 쓰는 값이에요. ERD 서버 규칙 6에 따라 공백과 괄호 `(){}[]` 를 지우고 영문은 대문자로 저장해요. (`V0001 (Test)` → `V0001TEST`) `src/utils/depositor-name.ts` 의 `normalizeDepositorName()` 하나를 SRV-27 입금 매칭(은행 CSV)도 그대로 써요.
 - `GET /credits/charge/{id}` — 내 충전 요청 한 건을 위와 같은 모양으로 돌려줘요. 없거나 다른 사람 요청이면 `404` `NOT_FOUND`, `id` 가 1 이상의 정수가 아니면 `400` `VALIDATION_FAILED` (`fields.id`) 예요.
+
+### 지도 마커 · 건물 · 층 · 구역 (SRV-24)
+
+`GET /booths/map` 은 앱 로그인(`Authorization: Bearer <accessToken>`)이 필요하고, 앱이 공개되지 않았으면 `503` `APP_NOT_OPEN` 이에요. `GET /booths/locations` 는 앱 토큰과 **백오피스 세션 쿠키(`sid`)** 를 모두 받아요. (백오피스 위치 드롭다운도 이 API 를 써요)
+
+- `GET /booths/map?floorId=12` — 고른 층의 부스 마커를 돌려줘요. 쿼리는 `floorId`(선택, 1 이상의 정수) · `x` · `y` · `myFloorId`(선택, 셋을 함께)예요.
+  - `floorId` 를 안 보내면 **모든 층**의 마커를 돌려주고 응답의 `floorId` 는 `null` 이에요.
+  - 응답은 `{ floorId, markers: [{ boothId, name, category, type, status, grade, floorId, building, floor, x, y, distanceM, walkMinutes }] }` 이에요. `x` · `y` 는 층 지도 이미지 기준 비율(0~1)이고, `grade` 는 운영하는 반의 학년이라 특별 부스는 `null` 이에요.
+  - 앱이 마커 아이콘 · 학년 칩을 그릴 수 있게 API 문서의 마커에 `type` · `grade` 를 더했어요. (앱 `MapMarker` 모델이 그 두 값을 읽어요)
+  - `x` · `y` · `myFloorId` 를 보내면 그 자리에서 각 마커까지의 직선 거리를 층의 실제 크기(`floors.width_m` · `height_m`)로 재서 `distanceM`(m, 반올림) · `walkMinutes`(분)를 채우고 가까운 순서로 정렬해요. 안 보내면 두 값이 `null` 이고 부스 id 순서예요. `x` · `y` 는 내가 있는 층(`myFloorId`)의 지도 기준이고, 셋 중 일부만 보내면 `400` 이에요.
+  - 도보 시간은 API 문서대로 `거리 ÷ 1.2m/s + 층 차이 × 30초` 를 분 단위로 올림해요. (`WALKING_METERS_PER_SECOND` · `SECONDS_PER_FLOOR`) 같은 층의 0m 면 0분, 같은 층 72m 면 1분, 1층 차이면 30초를 더해요. 층 차이는 마커의 층 번호(`floor`)와 `myFloorId` 층의 번호 차이예요.
+  - 숨김(`hidden`) · 삭제(`deleted_at`) 부스는 빼요. 부스 위치는 그 부스의 **가장 최근** `booth_locations` 한 건이라, 위치를 옮긴 부스는 옮긴 층에만 나와요.
+  - 없는 층 · 지운 층이면 `404` 가 아니라 `{ floorId, markers: [] }` 예요. (API 문서의 `GET /booths/map` 상태 표에 `404` 가 없어요)
+  - `floorId` · `myFloorId` 가 정수가 아니거나 0 이하면 `400` `VALIDATION_FAILED` (`fields.floorId` · `fields.myFloorId`), 내 위치 셋 중 일부만 보내거나 `x` · `y` 가 0~1 밖이면 `400` (`fields.x` · `fields.y`)예요. `myFloorId` 가 없는 층 · 지운 층이면 `400` (`fields.myFloorId`)이에요.
+- `GET /booths/locations` — `{ buildings: [{ name, floors: [{ id, level, label, mapImageUrl, widthM, heightM, zones: [{ id, name }] }] }] }` 를 돌려줘요.
+  - 순서는 건물 `sort_order` → 층 `level` → 구역 이름이에요. 층이 없는 건물은 `floors: []`, 구역이 없는 층은 `zones: []` 예요.
+  - 지운 건물 · 층 · 구역은 빼요.
+  - 앱 토큰으로 오면 앱이 비공개일 때 `503` `APP_NOT_OPEN` 이지만, 유효한 백오피스 세션으로 오면 앱 공개 여부와 상관없이 조회돼요. (`requireAppOrAdminSession` · `requireAppOpenForAppAuth`)
+- `/booths/map` · `/booths/locations` 는 고정 경로라 `routes/index.ts` 에서 부스 상세(`/:id`)보다 **먼저** 붙여요. 상세의 `/:id` 가 `requireAppAuth` 를 먼저 타서, 순서가 바뀌면 토큰 없는 `/booths/map` 이 상세 쪽 `401` 끝나 버려요.
 
 ### 이미지 정적 서빙
 
@@ -152,6 +177,29 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - `409 CONFLICT`: 처리 중(`pending` · `needs_review`)인 충전 요청이 있거나 이미 탈퇴한 계정이면 탈퇴할 수 없어요. (같은 계정의 탈퇴 요청이 겹쳐도 회원 행 잠금으로 한 번만 처리돼요)
   - 학생의 `depositCode` 는 학번이에요. (`users.deposit_code` 는 비어 있고, `buildAppUser()` 가 명부 학번으로 계산해요. 방문객은 첫 충전 때 SRV-26 이 발급한 V 코드)
   - 같은 트랜잭션에 관리 기록 `user.delete`(누가 · 전후 값 · 사유 · 요청 ID)를 남겨요. (SRV-14)
+
+### 크레딧 잔액 · 거래 내역 (SRV-25)
+
+앱 로그인이 필요하고, 두 API 모두 `requireAppAuth` → `requireAppOpen` 아래에 있어요. 토큰이 없거나 위조면 `401 UNAUTHORIZED`, 만료면 `401 TOKEN_EXPIRED`, 앱이 아직 공개되지 않았으면 `503 APP_NOT_OPEN` 이에요.
+
+- `GET /me/credit` — `{ "balance": 12400, "used": 17600, "pendingChargeAmount": 0, "asOf": "2026-10-23T03:05:00.000Z" }`
+  - `balance` 는 지금 잔액(`users.credit_balance`)이에요.
+  - `used` 는 **지금까지 쓴 크레딧 = 결제로 나간 합계 − 환불로 돌아온 합계**예요. 관리자 조정은 쓴 돈이 아니라서 넣지 않아요. (원장의 `payment` · `refund` 항목만 셈)
+  - `pendingChargeAmount` 는 아직 승인되지 않은 충전 요청(`pending` · `needs_review`)의 합계예요. 승인 · 반려된 요청은 빠져요.
+  - 네 값을 **한 번의 SELECT 로** 읽어서, 잔액과 사용액이 서로 다른 시점의 값이 되지 않아요. `asOf` 가 그 시각이에요.
+- `GET /transactions` — 거래 내역을 최신 순으로 한 페이지씩 돌려줘요. 원장(`credit_ledger_entries`)과 **승인 전 충전 요청**(`pending` · `needs_review` · `rejected`)을 합쳐서 읽어요. 승인된 충전은 원장 한 줄로만 나와 두 번 나오지 않아요.
+  - 쿼리: `type`(선택, `charge` · `purchase`), `limit`(선택, 1~100 · 기본 30), `cursor`(선택, 앞 페이지 응답의 `nextCursor` 를 그대로)
+  - `type=purchase` 는 **구매 탭**이라 결제와 환불을 함께 돌려줘요. (환불 항목의 `type` 은 `refund` 예요) `type` 을 안 보내면 전부 — 조정(`adjustment`)도 여기에만 나와요.
+  - 응답: `{ "items": [ … ], "summary": { "chargeTotal": 10000, "useTotal": 2000 }, "nextCursor": "eyJ0Ijoi…" }`. `summary` 는 **첫 페이지에만** 있고 다음 페이지는 `null` 이에요. `chargeTotal` 은 승인된 충전 합계, `useTotal` 은 결제 − 환불이에요. (조정 · 승인 전 요청은 넣지 않아요)
+  - 거래 한 줄: `{ "id": "payment-5702", "type": "purchase", "title": "3-1 로제떡볶이", "subtitle": "로제떡볶이 외 1개", "occurredAt": "2026-10-23T02:41:10.000Z", "status": "completed", "amount": -3500, "refId": 5702 }`
+    - `id` 는 `{종류}-{출처 id}` 예요. (`charge-498` · `payment-5702` · `refund-88` · `adjustment-12`)
+    - `type` 은 원장의 `payment` 를 앱에 **`purchase`(구매)** 로 바꿔 보내요. 승인 전 충전 요청도 `type` 은 `charge` 이고 `status` 가 `pending` · `needs_review` · `rejected` 입니다.
+    - `title` · `subtitle`: 충전은 `크레딧 충전` / `입금자명 2205 이재원`, 구매 · 환불은 **부스 이름** / `첫 메뉴 외 N개`(환불은 뒤에 `환불`), 조정은 `크레딧 조정` / 조정 사유예요. 메뉴가 없는 결제는 `subtitle` 이 `null` 이에요.
+    - `status`: 충전은 충전 요청 상태(`approved` · `pending` · `needs_review` · `rejected`), 구매는 결제 상태(`completed` · `refunded`), 환불 · 조정은 `completed` 예요.
+    - `amount` 는 부호가 있어요. 충전 · 환불은 `+`, 결제는 `−`, 조정은 지급이면 `+` · 차감이면 `−` 예요.
+    - `refId` 는 충전 요청 id · 결제 id 이고, **환불은 원래 결제 id** (앱이 결제 상세를 열 수 있게) · 조정은 원장 id 예요.
+  - 페이지는 **(시각, id) 내림차순**이고, `cursor` 는 그 두 값과 출처를 담은 **base64url** 이에요. 같은 밀리초에 원장과 충전 요청이 섞여도 다음 페이지가 빠지거나 겹치지 않아요. cursor 모양 · 값이 틀리면 `400` (`fields.cursor`) 이에요.
+  - 쿼리가 틀리면 `400 VALIDATION_FAILED` 이고 `fields` 에 칸별 이유가 붙어요. (예: `fields.type`, `fields.limit`, `fields.cursor`)
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
