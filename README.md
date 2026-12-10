@@ -63,24 +63,24 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ## API
 
-| 요청                       | 응답                                                                                                                         |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                                 |
-| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                                  |
-| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                                                            |
-| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                                                 |
-| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                                |
-| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                               |
-| `POST /auth/social`        | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양)      |
-| `POST /auth/refresh`       | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                     |
-| `POST /auth/logout`        | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                            |
-| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                                  |
-| `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                         |
-| `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                               |
-| `GET /booths/map`          | `200` `{ "floorId", "markers": [마커, …] }` · 인증 필요 · `floorId` 로 층을 고르고 `x` · `y` 를 보내면 거리 · 도보 시간 포함 |
-| `GET /booths/locations`    | `200` `{ "buildings": [건물, …] }` (건물 → 층 → 구역) · 인증 필요                                                            |
-| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                            |
-| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                            |
+| 요청                       | 응답                                                                                                                                            |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`              | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                                                    |
+| `GET /app-versions`        | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                                                     |
+| `GET /app-versions/latest` | `200` 지금 앱 버전 · 없으면 `404`                                                                                                               |
+| `GET /app-versions/:id`    | `200` 앱 버전 · 없으면 `404`                                                                                                                    |
+| `POST /app-versions`       | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                                                   |
+| `PATCH /app-versions/:id`  | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                                                  |
+| `POST /auth/social`        | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양)                         |
+| `POST /auth/refresh`       | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                                        |
+| `POST /auth/logout`        | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                                               |
+| `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                                                     |
+| `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                                            |
+| `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                                                  |
+| `GET /booths/map`          | `200` `{ "floorId", "markers": [마커, …] }` · 인증 필요 · `floorId`(선택)로 층을 고르고 `x` · `y` · `myFloorId` 를 보내면 거리 · 도보 시간 포함 |
+| `GET /booths/locations`    | `200` `{ "buildings": [건물, …] }` (건물 → 층 → 구역) · 앱 토큰 또는 백오피스 세션                                                              |
+| 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                               |
+| 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                               |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
 
@@ -96,20 +96,22 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ### 지도 마커 · 건물 · 층 · 구역 (SRV-24)
 
-앱 로그인(`Authorization: Bearer <accessToken>`)이 필요해요. 앱이 공개되지 않았으면 `503` `APP_NOT_OPEN` 이에요.
+`GET /booths/map` 은 앱 로그인(`Authorization: Bearer <accessToken>`)이 필요하고, 앱이 공개되지 않았으면 `503` `APP_NOT_OPEN` 이에요. `GET /booths/locations` 는 앱 토큰과 **백오피스 세션 쿠키(`sid`)** 를 모두 받아요. (백오피스 위치 드롭다운도 이 API 를 써요)
 
-- `GET /booths/map?floorId=12` — 그 층의 부스 마커를 돌려줘요. 쿼리는 `floorId`(필수, 1 이상의 정수) · `x` · `y`(선택, 둘 다 보내야 해요)예요.
+- `GET /booths/map?floorId=12` — 고른 층의 부스 마커를 돌려줘요. 쿼리는 `floorId`(선택, 1 이상의 정수) · `x` · `y` · `myFloorId`(선택, 셋을 함께)예요.
+  - `floorId` 를 안 보내면 **모든 층**의 마커를 돌려주고 응답의 `floorId` 는 `null` 이에요.
   - 응답은 `{ floorId, markers: [{ boothId, name, category, type, status, grade, floorId, building, floor, x, y, distanceM, walkMinutes }] }` 이에요. `x` · `y` 는 층 지도 이미지 기준 비율(0~1)이고, `grade` 는 운영하는 반의 학년이라 특별 부스는 `null` 이에요.
   - 앱이 마커 아이콘 · 학년 칩을 그릴 수 있게 API 문서의 마커에 `type` · `grade` 를 더했어요. (앱 `MapMarker` 모델이 그 두 값을 읽어요)
-  - `x` · `y` 를 보내면 그 자리에서 각 마커까지의 직선 거리를 층의 실제 크기(`floors.width_m` · `height_m`)로 재서 `distanceM`(m, 반올림) · `walkMinutes`(분)를 채우고 가까운 순서로 정렬해요. 안 보내면 두 값이 `null` 이고 부스 id 순서예요.
-  - 도보 시간은 분당 70m(시속 약 4.2km)로 걷는다고 보고 올림해요. 같은 자리여도 1분이에요. (`WALKING_METERS_PER_MINUTE`)
+  - `x` · `y` · `myFloorId` 를 보내면 그 자리에서 각 마커까지의 직선 거리를 층의 실제 크기(`floors.width_m` · `height_m`)로 재서 `distanceM`(m, 반올림) · `walkMinutes`(분)를 채우고 가까운 순서로 정렬해요. 안 보내면 두 값이 `null` 이고 부스 id 순서예요. `x` · `y` 는 내가 있는 층(`myFloorId`)의 지도 기준이고, 셋 중 일부만 보내면 `400` 이에요.
+  - 도보 시간은 API 문서대로 `거리 ÷ 1.2m/s + 층 차이 × 30초` 를 분 단위로 올림해요. (`WALKING_METERS_PER_SECOND` · `SECONDS_PER_FLOOR`) 같은 층의 0m 면 0분, 같은 층 72m 면 1분, 1층 차이면 30초를 더해요. 층 차이는 마커의 층 번호(`floor`)와 `myFloorId` 층의 번호 차이예요.
   - 숨김(`hidden`) · 삭제(`deleted_at`) 부스는 빼요. 부스 위치는 그 부스의 **가장 최근** `booth_locations` 한 건이라, 위치를 옮긴 부스는 옮긴 층에만 나와요.
   - 없는 층 · 지운 층이면 `404` 가 아니라 `{ floorId, markers: [] }` 예요. (API 문서의 `GET /booths/map` 상태 표에 `404` 가 없어요)
-  - `floorId` 가 없거나 정수가 아니면 `400` `VALIDATION_FAILED` (`fields.floorId`), `x` · `y` 를 하나만 보내거나 0~1 밖이면 `400` (`fields.x` · `fields.y`)예요.
+  - `floorId` · `myFloorId` 가 정수가 아니거나 0 이하면 `400` `VALIDATION_FAILED` (`fields.floorId` · `fields.myFloorId`), 내 위치 셋 중 일부만 보내거나 `x` · `y` 가 0~1 밖이면 `400` (`fields.x` · `fields.y`)예요. `myFloorId` 가 없는 층 · 지운 층이면 `400` (`fields.myFloorId`)이에요.
 - `GET /booths/locations` — `{ buildings: [{ name, floors: [{ id, level, label, mapImageUrl, widthM, heightM, zones: [{ id, name }] }] }] }` 를 돌려줘요.
   - 순서는 건물 `sort_order` → 층 `level` → 구역 이름이에요. 층이 없는 건물은 `floors: []`, 구역이 없는 층은 `zones: []` 예요.
   - 지운 건물 · 층 · 구역은 빼요.
-- `/booths/map` · `/booths/locations` 는 고정 경로라 `routes/index.ts` 에서 부스 상세(`/:id`)보다 **먼저** 붙여요. 상세의 `/:id` 가 `requireAppAuth` 를 먼저 타서, 순서가 바뀌면 토큰 없는 `/booths/map` 이 상세 쪽 `401` 로 끝나 버려요.
+  - 앱 토큰으로 오면 앱이 비공개일 때 `503` `APP_NOT_OPEN` 이지만, 유효한 백오피스 세션으로 오면 앱 공개 여부와 상관없이 조회돼요. (`requireAppOrAdminSession` · `requireAppOpenForAppAuth`)
+- `/booths/map` · `/booths/locations` 는 고정 경로라 `routes/index.ts` 에서 부스 상세(`/:id`)보다 **먼저** 붙여요. 상세의 `/:id` 가 `requireAppAuth` 를 먼저 타서, 순서가 바뀌면 토큰 없는 `/booths/map` 이 상세 쪽 `401` 끝나 버려요.
 
 ### 이미지 정적 서빙
 

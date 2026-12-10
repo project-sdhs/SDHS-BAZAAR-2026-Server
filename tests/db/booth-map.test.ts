@@ -5,7 +5,7 @@ import { closePool, getPool } from '../../src/db/pool.js';
 import {
   findFloor,
   findLocations,
-  findMarkersOnFloor,
+  findMarkers,
 } from '../../src/repositories/booth-map.repository.js';
 import { getBoothMap } from '../../src/services/booth-map.service.js';
 
@@ -203,16 +203,16 @@ afterAll(async () => {
 });
 
 describe('findFloor (DB)', () => {
-  it('층의 실제 크기를 돌려주고, 없는 층 · 지운 층은 null 이다', async () => {
-    expect(await findFloor(floorId)).toEqual({ floorId, widthM: 80, heightM: 24 });
+  it('층 번호와 실제 크기를 돌려주고, 없는 층 · 지운 층은 null 이다', async () => {
+    expect(await findFloor(floorId)).toEqual({ floorId, level: 2, widthM: 80, heightM: 24 });
     expect(await findFloor(999_999_999)).toBeNull();
     expect(await findFloor(deletedFloorId)).toBeNull();
   });
 });
 
-describe('findMarkersOnFloor (DB)', () => {
+describe('findMarkers (DB)', () => {
   it('그 층에 공개된 부스만, 부스마다 가장 최근 위치로 찍는다', async () => {
-    const markers = await findMarkersOnFloor(floorId, NOON);
+    const markers = await findMarkers(floorId, NOON);
 
     // 숨김 · 삭제 부스와, 가장 최근 위치가 다른 층인 부스는 빠져요.
     expect(markers.map((marker) => marker.boothId)).toEqual([
@@ -233,6 +233,8 @@ describe('findMarkersOnFloor (DB)', () => {
       floor: 2,
       x: 0.5,
       y: 0.5,
+      floorWidthM: 80,
+      floorHeightM: 24,
     });
 
     // 특별 부스(반 없음)는 grade 가 null, 손으로 준비 중이면 preparing 이에요.
@@ -240,9 +242,18 @@ describe('findMarkersOnFloor (DB)', () => {
     expect(markers[2]).toMatchObject({ boothId: booths.upcoming, status: 'preparing' });
   });
 
+  it('층을 안 주면 모든 층의 공개 부스를 찍는다', async () => {
+    const markers = await findMarkers(undefined, NOON);
+    const ids = markers.map((marker) => marker.boothId);
+
+    expect(ids).toEqual([booths.tacoyaki, booths.photocase, booths.upcoming, booths.moved]);
+    // 옮긴 부스는 가장 최근 위치(옆 건물 1층)의 층 크기로 와요.
+    expect(markers[3]).toMatchObject({ floorId: otherFloorId, floor: 1, x: 0.2, y: 0.2 });
+  });
+
   it('옮긴 부스는 가장 최근 위치가 있는 층에만 나온다', async () => {
-    const onOldFloor = await findMarkersOnFloor(floorId, NOON);
-    const onNewFloor = await findMarkersOnFloor(otherFloorId, NOON);
+    const onOldFloor = await findMarkers(floorId, NOON);
+    const onNewFloor = await findMarkers(otherFloorId, NOON);
 
     expect(onOldFloor.map((marker) => marker.boothId)).not.toContain(booths.moved);
     expect(onNewFloor.map((marker) => marker.boothId)).toEqual([booths.moved]);
@@ -250,20 +261,20 @@ describe('findMarkersOnFloor (DB)', () => {
   });
 
   it('부스가 없는 층은 빈 목록이다', async () => {
-    expect(await findMarkersOnFloor(emptyFloorId, NOON)).toEqual([]);
+    expect(await findMarkers(emptyFloorId, NOON)).toEqual([]);
   });
 });
 
 describe('getBoothMap (DB)', () => {
   it('자리를 보내면 층 크기로 잰 거리 · 도보 시간을 채워 가까운 순서로 돌려준다', async () => {
-    const result = await getBoothMap({ floorId, x: 0.5, y: 0.5 }, NOON);
+    const result = await getBoothMap({ floorId, x: 0.5, y: 0.5, myFloorId: floorId }, NOON);
 
     expect(result.floorId).toBe(floorId);
     expect(result.markers).toHaveLength(3);
-    // 같은 자리(0.5, 0.5)에 있는 마커 셋 → 거리 0 · 1분, 같으면 부스 id 순서예요.
+    // 같은 자리(0.5, 0.5)에 있는 마커 셋 → 거리 0 · 같은 층이므로 0분, 같으면 부스 id 순서예요.
     for (const marker of result.markers) {
       expect(marker.distanceM).toBe(0);
-      expect(marker.walkMinutes).toBe(1);
+      expect(marker.walkMinutes).toBe(0);
     }
     expect(result.markers.map((marker) => marker.boothId)).toEqual([
       booths.tacoyaki,
@@ -272,11 +283,43 @@ describe('getBoothMap (DB)', () => {
     ]);
   });
 
+  it('내 층과 다른 층 부스는 층 차이 × 30초를 더한다', async () => {
+    // 옆 건물 1층(1)에 서서 신관 2층(2) 부스를 보면 1층 차이 → 30초예요.
+    const result = await getBoothMap({ floorId, x: 0.5, y: 0.5, myFloorId: otherFloorId }, NOON);
+
+    for (const marker of result.markers) {
+      expect(marker.distanceM).toBe(0);
+      expect(marker.walkMinutes).toBe(1);
+    }
+  });
+
+  it('층을 안 고르면 모든 층의 마커를 floorId: null 로 돌려준다', async () => {
+    const result = await getBoothMap({}, NOON);
+
+    expect(result.floorId).toBeNull();
+    expect(result.markers.map((marker) => marker.boothId)).toEqual([
+      booths.tacoyaki,
+      booths.photocase,
+      booths.upcoming,
+      booths.moved,
+    ]);
+  });
+
   it('자리를 안 보내면 거리 · 도보 시간이 null 이다', async () => {
     const result = await getBoothMap({ floorId }, NOON);
 
     expect(result.markers.map((marker) => marker.distanceM)).toEqual([null, null, null]);
     expect(result.markers.map((marker) => marker.walkMinutes)).toEqual([null, null, null]);
+  });
+
+  it('내 위치의 층이 없으면 400 VALIDATION_FAILED (fields.myFloorId)', async () => {
+    await expect(
+      getBoothMap({ floorId, x: 0.5, y: 0.5, myFloorId: 999_999_999 }, NOON),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'VALIDATION_FAILED',
+      fields: { myFloorId: '없는 층이에요.' },
+    });
   });
 });
 

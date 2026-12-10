@@ -3,7 +3,7 @@ import type { RowDataPacket } from 'mysql2';
 import { getPool } from '../db/pool.js';
 import type {
   BoothMapFloor,
-  BoothMapMarkerBase,
+  BoothMapMarkerSource,
   BoothLocations,
   MapBuilding,
   MapFloor,
@@ -21,6 +21,7 @@ import { computeBoothStatus } from '../services/booth-operation.service.js';
 
 interface FloorRow extends RowDataPacket {
   id: number;
+  level: number;
   width_m: number;
   height_m: number;
 }
@@ -40,6 +41,8 @@ interface MarkerRow extends RowDataPacket {
   building_name: string;
   x: number;
   y: number;
+  width_m: number;
+  height_m: number;
 }
 
 interface LocationRow extends RowDataPacket {
@@ -56,7 +59,8 @@ interface LocationRow extends RowDataPacket {
 }
 
 /**
- * 그 층에 찍을 부스들. 위치가 등록된 부스만 나오고, 부스마다 가장 최근 위치 한 건만 써요.
+ * 지도에 찍을 부스들. 위치가 등록된 부스만 나오고, 부스마다 가장 최근 위치 한 건만 써요.
+ * `floorId` 를 주면 그 층만, 안 주면 모든 층의 부스예요.
  * 부스 id 순서로 돌려주고, 거리 정렬은 서비스가 해요.
  */
 const SELECT_MARKERS = `
@@ -72,6 +76,8 @@ const SELECT_MARKERS = `
     TIME_FORMAT(b.close_time, '%H:%i:%s') AS close_time_seconds,
     f.id AS floor_id,
     f.level AS floor_level,
+    f.width_m,
+    f.height_m,
     bd.name AS building_name,
     bl.x,
     bl.y
@@ -88,8 +94,6 @@ const SELECT_MARKERS = `
   LEFT JOIN classes c ON c.id = b.class_id AND c.deleted_at IS NULL
   WHERE b.deleted_at IS NULL
     AND b.hidden = FALSE
-    AND bl.floor_id = ?
-  ORDER BY b.id
 `;
 
 /** 건물 → 층 → 구역. 화면에 보여 줄 순서(건물 정렬값 · 층 · 구역 이름)로 돌려줘요. */
@@ -112,10 +116,10 @@ const SELECT_LOCATIONS = `
   ORDER BY bd.sort_order, bd.id, f.level, f.id, z.name, z.id
 `;
 
-/** 층 하나의 크기(m). 없거나 지운 층이면 null 이에요. */
+/** 층 하나의 크기(m)와 층 번호. 없거나 지운 층이면 null 이에요. */
 export async function findFloor(floorId: number): Promise<BoothMapFloor | null> {
   const [rows] = await getPool().execute<FloorRow[]>(
-    `SELECT id, width_m, height_m
+    `SELECT id, level, width_m, height_m
      FROM floors
      WHERE id = ?
        AND deleted_at IS NULL
@@ -128,18 +132,34 @@ export async function findFloor(floorId: number): Promise<BoothMapFloor | null> 
     return null;
   }
 
-  return { floorId: row.id, widthM: Number(row.width_m), heightM: Number(row.height_m) };
+  return {
+    floorId: row.id,
+    level: row.level,
+    widthM: Number(row.width_m),
+    heightM: Number(row.height_m),
+  };
 }
 
 /**
- * 그 층에 있는 부스 마커. 운영 상태(`status`)는 SRV-13 의 `computeBoothStatus` 로 계산해요.
+ * 지도에 찍을 부스 마커. `floorId` 를 안 주면 모든 층의 부스예요.
+ * 운영 상태(`status`)는 SRV-13 의 `computeBoothStatus` 로 계산해요.
  * `now` 는 그 계산에 쓸 시각이에요. (기본: 지금)
  */
-export async function findMarkersOnFloor(
-  floorId: number,
+export async function findMarkers(
+  floorId: number | undefined,
   now: Date = new Date(),
-): Promise<BoothMapMarkerBase[]> {
-  const [rows] = await getPool().execute<MarkerRow[]>(SELECT_MARKERS, [floorId]);
+): Promise<BoothMapMarkerSource[]> {
+  const params: number[] = [];
+  let sql = SELECT_MARKERS;
+
+  if (floorId !== undefined) {
+    sql += '    AND bl.floor_id = ?\n';
+    params.push(floorId);
+  }
+
+  sql += '  ORDER BY b.id';
+
+  const [rows] = await getPool().execute<MarkerRow[]>(sql, params);
 
   return rows.map((row) => ({
     boothId: row.booth_id,
@@ -164,6 +184,8 @@ export async function findMarkersOnFloor(
     floor: row.floor_level,
     x: Number(row.x),
     y: Number(row.y),
+    floorWidthM: Number(row.width_m),
+    floorHeightM: Number(row.height_m),
   }));
 }
 
