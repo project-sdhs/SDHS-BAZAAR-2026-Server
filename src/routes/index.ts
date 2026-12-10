@@ -5,6 +5,7 @@ import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
 import { boothMapRouter } from './booth-map.routes.js';
 import { boothPopularRouter } from './booth-popular.routes.js';
+import { creditRouter } from './credit.routes.js';
 import { healthRouter } from './health.routes.js';
 import { publicSettingsRouter } from './public-settings.routes.js';
 import { usersRouter } from './users.routes.js';
@@ -32,3 +33,6 @@ router.use('/booths', boothMapRouter);
 // `:id` 가 숫자가 아니면 상세 라우터가 `next('route')` 로 넘기므로, `/booths/map` 같은
 // 고정 경로 라우터(SRV-21 목록 · SRV-24 지도)는 위에서 먼저 받아요.
 router.use('/booths', boothDetailRouter);
+
+// 크레딧 잔액은 /me/credit, 거래 내역은 /transactions 라서 루트에 붙여요. (SRV-25)
+router.use(creditRouter);
