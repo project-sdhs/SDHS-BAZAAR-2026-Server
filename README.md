@@ -77,6 +77,8 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `GET /uploads/<경로>`      | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                             |
 | `GET /booths/{id}`         | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                    |
 | `GET /booths/{id}/menus`   | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                          |
+| `GET /booths/map`          | `200` 선택한 층의 부스 마커 · `floorId` · `x` · `y` 필요 · 잘못된 값이면 `400`                                          |
+| `GET /booths/locations`    | `200` 건물 · 층 · 구역 목록                                                                                             |
 | 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                       |
 | 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                       |
 
@@ -91,6 +93,12 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - `GET /booths/{id}/menus` — `{ id, name, description, price, onSale, sortOrder, imageUrl }` 를 표시 순서대로 돌려줘요. `onSale=true` 면 판매 중인 메뉴만, `onSale=false` 면 판매하지 않는 메뉴만, 없으면 모두 돌려줘요. 그 밖의 값은 `400` `VALIDATION_FAILED` (`fields.onSale`).
 - 숨김(`hidden`) · 삭제(`deleted_at`)된 부스는 두 API 모두 `404` `NOT_FOUND` 예요. 없는 부스와 똑같이 알려 줘요.
 - `:id` 가 숫자가 아니면(`/booths/map` 같은 고정 경로) 이 라우터가 `next('route')` 로 다음 라우터에 넘겨요. 그래서 고정 경로 라우터를 `/:id` 보다 먼저 붙이지 않아도 돼요. 아무 라우터도 받지 않으면 공통 `404` `NOT_FOUND` 예요.
+
+### 지도 (SRV-24)
+
+- `GET /booths/map?floorId={id}&x={0~1}&y={0~1}` — 선택한 층의 공개 부스 마커를 현재 위치에서 가까운 순으로 돌려요. 층의 실제 가로·세로 길이를 써서 유클리드 거리(m)를 계산하고, 20m당 1분으로 올림한 도보 시간을 함께 보내요.
+- `GET /booths/locations` — 건물 표시 순서 → 층 번호 → 구역 id 순으로 건물, 층 지도 이미지·크기, 구역을 돌려요.
+- 위치가 삭제됐거나 층·건물이 삭제됐으면 마커와 목록에서 빠져요. 숨김 · 삭제된 부스는 마커에서 빠져요.
 
 ### 이미지 정적 서빙
 
