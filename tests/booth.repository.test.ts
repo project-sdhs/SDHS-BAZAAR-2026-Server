@@ -55,7 +55,7 @@ describe('부스 저장소', () => {
     const items = await findAll(
       {
         grade: 2,
-        type: 'normal',
+        special: false,
         status: 'open',
         sort: 'popular',
         q: '100%_!',
@@ -102,15 +102,14 @@ describe('부스 저장소', () => {
     ]);
   });
 
-  it('추천 목록은 숨김·삭제된 항목과 표시 순서가 없는 특별 부스를 제외한다', async () => {
+  it('추천 목록은 숨김·삭제된 항목을 제외하고 표시 순서가 없는 특별 부스를 뒤에 둔다', async () => {
     await findFeatured();
 
     const [sql, params] = database.execute.mock.calls[0];
     expect(sql).toContain('b.deleted_at IS NULL');
     expect(sql).toContain('b.hidden = FALSE');
     expect(sql).toContain("b.type = 'special'");
-    expect(sql).toContain('b.featured_order IS NOT NULL');
-    expect(sql).toContain('ORDER BY b.featured_order, b.id');
+    expect(sql).toContain('ORDER BY b.featured_order IS NULL, b.featured_order, b.id');
     expect(params).toBeUndefined();
   });
 });

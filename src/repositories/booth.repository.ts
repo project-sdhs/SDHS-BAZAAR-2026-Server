@@ -8,20 +8,21 @@ import { SELECT_BOOTH, toBoothSummary, type BoothDetailRow } from './booth-detai
 function searchCondition(query: string): { sql: string; params: string[] } {
   const escaped = query.replace(/[!%_]/g, '!$&');
   const pattern = `%${escaped}%`;
-  const like = "LIKE ? ESCAPE '!'";
+  const withoutWhitespace = (value: string) => `REGEXP_REPLACE(${value}, '[[:space:]]+', '')`;
+  const like = `LIKE ${withoutWhitespace('?')} ESCAPE '!'`;
 
   return {
     sql: `(
-      b.name ${like}
-      OR b.category ${like}
-      OR CONCAT(c.grade, '학년 ', c.class_no, '반') ${like}
+      ${withoutWhitespace('b.name')} ${like}
+      OR ${withoutWhitespace('b.category')} ${like}
+      OR ${withoutWhitespace("CONCAT(c.grade, '학년 ', c.class_no, '반')")} ${like}
       OR EXISTS (
         SELECT 1
         FROM menus m
         WHERE m.booth_id = b.id
           AND m.deleted_at IS NULL
           AND m.on_sale = TRUE
-          AND m.name ${like}
+          AND ${withoutWhitespace('m.name')} ${like}
       )
     )`,
     params: [pattern, pattern, pattern, pattern],
@@ -37,9 +38,9 @@ export async function findAll(query: BoothListQuery, now = new Date()): Promise<
     params.push(query.grade);
   }
 
-  if (query.type !== undefined) {
+  if (query.special !== undefined) {
     conditions.push('b.type = ?');
-    params.push(query.type);
+    params.push(query.special ? 'special' : 'normal');
   }
 
   if (query.q) {
@@ -86,8 +87,7 @@ export async function findFeatured(now = new Date()): Promise<BoothSummary[]> {
      WHERE b.deleted_at IS NULL
        AND b.hidden = FALSE
        AND b.type = 'special'
-       AND b.featured_order IS NOT NULL
-     ORDER BY b.featured_order, b.id`,
+     ORDER BY b.featured_order IS NULL, b.featured_order, b.id`,
   );
 
   return rows.map((row) => toBoothSummary(row, now));

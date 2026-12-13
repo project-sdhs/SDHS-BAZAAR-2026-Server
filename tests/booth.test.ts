@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.js';
 import type { BoothSummary } from '../src/models/booth-detail.model.js';
+import type { ErrorResponse } from '../src/utils/http-error.js';
 
 const fakeRepository = vi.hoisted(() => ({
   findAll: vi.fn<() => Promise<BoothSummary[]>>(() => Promise.resolve([])),
@@ -89,13 +90,13 @@ describe('부스 API', () => {
 
   it('학년·유형·정렬·검색 query를 검증해 전달한다', async () => {
     const response = await get(
-      '/booths?grade=2&type=normal&status=open&sort=popular&q=%20디저트%20',
+      '/booths?grade=2&special=false&status=open&sort=popular&q=%20디저트%20',
     );
 
     expect(response.status).toBe(200);
     expect(fakeRepository.findAll).toHaveBeenCalledWith({
       grade: 2,
-      type: 'normal',
+      special: false,
       status: 'open',
       sort: 'popular',
       q: '디저트',
@@ -103,19 +104,32 @@ describe('부스 API', () => {
   });
 
   it('허용 범위 밖의 query는 400 VALIDATION_FAILED', async () => {
-    for (const query of [
-      '?grade=4',
-      '?type=unknown',
-      '?status=unknown',
-      '?sort=price',
-      `?q=${'가'.repeat(101)}`,
-    ]) {
+    for (const query of ['?grade=4', '?special=unknown', '?status=unknown', '?sort=price']) {
       const response = await get(`/booths${query}`);
       expect(response.status).toBe(400);
       expect(response.body).toMatchObject({ code: 'VALIDATION_FAILED' });
     }
 
     expect(fakeRepository.findAll).not.toHaveBeenCalled();
+  });
+
+  it('special=true를 특별 부스 필터로 전달한다', async () => {
+    expect((await get('/booths?special=true')).status).toBe(200);
+    expect(fakeRepository.findAll).toHaveBeenCalledWith({ special: true, sort: 'grade' });
+  });
+
+  it.each(['', '  ', '가'.repeat(31)])('유효하지 않은 q(%j)는 fields.q를 반환한다', async (q) => {
+    const response = await get(`/booths?q=${encodeURIComponent(q)}`);
+    const body = response.body as ErrorResponse;
+    expect(response.status).toBe(400);
+    expect(body.code).toBe('VALIDATION_FAILED');
+    expect(body.fields?.q).toBeTruthy();
+    expect(fakeRepository.findAll).not.toHaveBeenCalled();
+  });
+
+  it.each(['가', '가'.repeat(30)])('trim 후 길이가 유효한 q(%j)를 허용한다', async (q) => {
+    expect((await get(`/booths?q=${encodeURIComponent(` ${q} `)}`)).status).toBe(200);
+    expect(fakeRepository.findAll).toHaveBeenCalledWith({ q, sort: 'grade' });
   });
 
   it('추천 목록은 별도 조회하고 앱 비공개 상태에서는 503을 반환한다', async () => {
