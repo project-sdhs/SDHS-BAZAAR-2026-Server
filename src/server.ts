@@ -5,6 +5,7 @@ import { getAccessTokenSecret } from './config/auth.js';
 import { checkDbConnection } from './db/pool.js';
 import { connectRedis } from './db/redis.js';
 import { getAdminWebOrigins } from './config/admin.js';
+import { startDepositMatchingWorker } from './services/deposit-matching.service.js';
 
 const env = loadEnv();
 getAccessTokenSecret(); // 환경 변수가 설정되어 있는지 확인
@@ -41,4 +42,5 @@ app.listen(env.PORT, (error) => {
     throw error;
   }
   logger.info({ port: env.PORT }, '서버 실행 중');
+  startDepositMatchingWorker();
 });

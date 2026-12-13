@@ -112,8 +112,17 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - 같은 `Idempotency-Key` 는 첫 응답을 그대로 돌려주고(`Idempotent-Replayed: true`), 아직 처리 중이면 `409` `IDEMPOTENCY_IN_PROGRESS`, 같은 키로 다른 요청을 보내면 `422` `VALIDATION_FAILED` 예요. (SRV-11)
   - 바자회가 끝난 다음 날부터는 `409` `EVENT_ENDED`, 10분에 5번을 넘기면 `429` `RATE_LIMITED` (`Retry-After`) 예요. (SRV-13 · SRV-12)
   - 요청 한 건은 한 트랜잭션에서 **회원 행을 먼저 잠그고**(`FOR UPDATE`) → 같은 `Idempotency-Key` 요청 확인 → `pending` 확인 → 금액 한도 확인 → (필요하면) 입금 코드 발급 → `charge_requests` INSERT 순서로 처리해요. 그래서 같은 회원의 요청이 동시에 와도 `pending` 이 둘 생기지 않아요. (queries/08 `MULTIPLE_PENDING_CHARGES`)
-  - `depositor_name_normalized` 는 은행 CSV 와 맞출 때 쓰는 값이에요. ERD 서버 규칙 6에 따라 공백과 괄호 `(){}[]` 를 지우고 영문은 대문자로 저장해요. (`V0001 (Test)` → `V0001TEST`) `src/utils/depositor-name.ts` 의 `normalizeDepositorName()` 하나를 SRV-27 입금 매칭(은행 CSV)도 그대로 써요.
+  - `depositor_name_normalized` 는 은행 CSV 와 맞출 때 쓰는 값이에요. ERD 서버 규칙 6에 따라 공백과 괄호 `(){}[]` 를 지우고 영문은 대문자로 저장해요. 학번·방문 코드는 이름 앞이나 뒤에 있어도 같은 값이 돼요. (`2205 이재원` ↔ `이재원2205`, `V0001 (Test)` → `V0001TEST`) `src/utils/depositor-name.ts` 의 `normalizeDepositorName()` 하나를 SRV-27 입금 매칭(은행 CSV)도 그대로 써요.
 - `GET /credits/charge/{id}` — 내 충전 요청 한 건을 위와 같은 모양으로 돌려줘요. 없거나 다른 사람 요청이면 `404` `NOT_FOUND`, `id` 가 1 이상의 정수가 아니면 `400` `VALIDATION_FAILED` (`fields.id`) 예요.
+
+### 입금 자동 매칭 · 30분 확인 (SRV-27)
+
+서버가 시작되면 1분 간격으로 미연결 은행 입금과 `pending` 충전 요청을 대사하고, 30분이 지난 요청을 확인해요. 입금 CSV 저장 기능(SRV-40)은 `bank_deposits` 에 행을 저장하면 별도 호출 없이 다음 작업 주기에 매칭돼요.
+
+- 계좌와 입금 시각이 맞고, 입금자명·금액이 모두 일치하는 유일한 요청만 자동 승인해요. 충전 요청 승인, 은행 입금 연결, 크레딧 원장 기록, 잔액 갱신, `charge.auto_approve` 감사 로그는 사용자 → 충전 요청 → 입금 순서의 잠금과 같은 트랜잭션에서 처리해요.
+- 입금자명 표기가 다르거나 식별 코드가 없고, 금액이 다르거나 후보가 여러 개면 크레딧을 지급하지 않고 `needs_review` 로 바꿔요. 사유는 각각 `spacing_mismatch`, `missing_identifier`, `amount_mismatch`, `multiple_matches` 이며, 단일 추천 입금이 있으면 `suggested_bank_deposit_id` 에 남겨요.
+- 요청 후 30분 동안 후보 입금이 확인되지 않으면 `no_deposit_30m` 사유로 `needs_review` 처리해요. 자동 처리와 확인 대기 전환은 모두 `charge.needs_review` / `charge.auto_approve` 시스템 감사 로그를 남겨요.
+- 유일한 정확 매칭 외에는 자동 승인하지 않아요. 다시 실행해도 승인된 요청이나 확인 대기 요청을 재처리하지 않고, 동일 입금을 두 요청에 연결할 수 없어요.
 
 ### 지도 마커 · 건물 · 층 · 구역 (SRV-24)
 
