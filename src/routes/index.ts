@@ -4,6 +4,7 @@ import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
 import { boothPopularRouter } from './booth-popular.routes.js';
+import { boothRouter } from './booth.routes.js';
 import { healthRouter } from './health.routes.js';
 import { publicSettingsRouter } from './public-settings.routes.js';
 import { usersRouter } from './users.routes.js';
@@ -16,6 +17,9 @@ router.use('/auth', authRouter);
 router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 router.use('/users', usersRouter);
+
+// 부스 목록 · 추천 (SRV-21)
+router.use('/booths', boothRouter);
 
 // 부스 (SRV-22 인기 부스)
 // `/popular` 같은 고정 경로는 안전하게 부스 상세(SRV-23)의 `/:id` 보다 먼저 붙여요.
