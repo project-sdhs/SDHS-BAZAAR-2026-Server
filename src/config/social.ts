@@ -37,6 +37,18 @@ export function getGoogleClientIds(source: NodeJS.ProcessEnv = process.env): str
   return readList('GOOGLE_CLIENT_IDS', source);
 }
 
+/**
+ * 백오피스(관리자 웹) Google 로그인이 받는 audience 목록. (SRV-33)
+ *
+ * 앱 로그인은 Android · iOS · 웹 클라이언트 토큰을 모두 받지만, 백오피스는 웹 화면에서만
+ * 로그인하므로 **웹 OAuth 클라이언트 ID** 의 토큰만 받아요. 그래서 GOOGLE_CLIENT_IDS 와
+ * 따로 적어 두고 관리자 경로에서만 이 목록으로 검증해요. (리뷰: 관리자 로그인 audience 분리)
+ * 예: GOOGLE_WEB_CLIENT_IDS=1234-web.apps.googleusercontent.com
+ */
+export function getGoogleWebClientIds(source: NodeJS.ProcessEnv = process.env): string[] {
+  return readList('GOOGLE_WEB_CLIENT_IDS', source);
+}
+
 /** Apple identity 토큰의 audience 목록 (앱 번들 ID · Services ID) */
 export function getAppleClientIds(source: NodeJS.ProcessEnv = process.env): string[] {
   return readList('APPLE_CLIENT_IDS', source);
