@@ -18,6 +18,7 @@ import {
   changeOrdering,
   createMenu,
   readOps,
+  readMenuSnapshot,
   readPayments,
   requireBooth,
   requireMenu,
@@ -39,18 +40,26 @@ const menuFields = z.strictObject({
   description: z.string().trim().max(40).nullable(),
   price: z.number().int().min(1).max(100_000),
   onSale: z.boolean(),
-  sortOrder: z.number().int().min(1).max(2_147_483_647),
 });
 const createBody = menuFields.extend({
   description: menuFields.shape.description.default(null),
   onSale: z.boolean().default(true),
-  sortOrder: menuFields.shape.sortOrder.optional(),
 });
 const editBody = menuFields.partial().refine((body) => Object.keys(body).length > 0, {
   message: '수정할 메뉴 정보를 하나 이상 보내 주세요.',
 });
 const saleBody = z.strictObject({ onSale: z.boolean() });
-const orderingBody = z.strictObject({ orderingPaused: z.boolean() });
+const orderingBody = z.strictObject({ paused: z.boolean() });
+const paymentNumber = z
+  .string()
+  .regex(/^[1-9]\d*$/)
+  .transform(Number)
+  .pipe(z.number().int().max(2_147_483_647));
+const paymentsQuery = z.object({
+  no: paymentNumber.optional(),
+  cursor: paymentNumber.optional(),
+  limit: paymentNumber.pipe(z.number().max(100)).default(30),
+});
 
 const authenticate: RequestHandler = (req, res, next) => {
   if (/^Board(?:\s|$)/i.test(req.get('authorization') ?? '')) {
@@ -60,7 +69,7 @@ const authenticate: RequestHandler = (req, res, next) => {
   return requireAppOrAdminSession(req, res, next);
 };
 
-function authorize(leaderOnly = false, stream = false): RequestHandler {
+function authorize(stream = false): RequestHandler {
   return async (req, res, next) => {
     let boothId: number;
     try {
@@ -79,7 +88,6 @@ function authorize(leaderOnly = false, stream = false): RequestHandler {
       if (!canAccessAdminBooth(scope, boothId)) throw new ForbiddenError();
       operator = {
         actor: { type: 'admin_account', adminId: account.id, role: account.role },
-        userId: account.userId,
         ...(requestId ? { requestId } : {}),
       };
     } else if (locals.auth) {
@@ -87,15 +95,8 @@ function authorize(leaderOnly = false, stream = false): RequestHandler {
       const scope = await computeAppScope(user);
       const booth = scope.operatingBooths.find((item) => item.boothId === boothId);
       if (!booth) throw new ForbiddenError();
-      if (leaderOnly && booth.role !== 'class_leader') {
-        throw new ForbiddenError({
-          code: 'NOT_ADMIN',
-          message: '메뉴 관리는 반장만 할 수 있어요.',
-        });
-      }
       operator = {
         actor: { type: 'user', userId, role: booth.role },
-        userId,
         ...(requestId ? { requestId } : {}),
       };
     } else {
@@ -113,8 +114,8 @@ const validateMenuId: RequestHandler = (req, res, next) => {
   next();
 };
 
-function publishMenu(boothId: number, menu: Awaited<ReturnType<typeof requireMenu>>): void {
-  sseHub.publish(`board:${boothId}`, 'menu.updated', menu);
+async function publishMenu(boothId: number): Promise<void> {
+  sseHub.publish(`board:${boothId}`, 'menu.updated', await readMenuSnapshot(boothId));
 }
 
 export const boothOpsRouter = Router();
@@ -137,13 +138,15 @@ boothOpsRouter.patch<
   requireAppOpen,
   async (_req, res) => {
     const boothId = res.locals.boothId;
-    const { orderingPaused } = res.locals.validated.body;
-    const { changed, ops } = await changeOrdering(boothId, orderingPaused, res.locals.operator);
+    const { paused } = res.locals.validated.body;
+    const { changed, closeTime, ops } = await changeOrdering(boothId, paused, res.locals.operator);
     if (changed) {
       sseHub.publish(`board:${boothId}`, 'booth.status', {
         boothId,
         status: ops.status,
         orderingPaused: ops.orderingPaused,
+        pausedAt: ops.pausedAt,
+        closeTime,
       });
     }
     res.json(ops);
@@ -153,14 +156,14 @@ boothOpsRouter.patch<
 boothOpsRouter.post<ParamsDictionary, unknown, unknown, ParsedQs, OpsBodyLocals<typeof createBody>>(
   '/:id/menus',
   authenticate,
-  authorize(true),
+  authorize(),
   validateRequest({ body: createBody }),
   requireAppOpen,
   async (_req, res) => {
     const boothId = res.locals.boothId;
     const { body } = res.locals.validated;
     const menu = await createMenu(boothId, body, res.locals.operator);
-    publishMenu(boothId, menu);
+    await publishMenu(boothId);
     res.status(201).json(menu);
   },
 );
@@ -182,7 +185,7 @@ boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocal
       res.locals.operator,
       'menu.sale_update',
     );
-    publishMenu(boothId, menu);
+    await publishMenu(boothId);
     res.json(menu);
   },
 );
@@ -190,7 +193,7 @@ boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocal
 boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocals<typeof editBody>>(
   '/:id/menus/:menuId',
   authenticate,
-  authorize(true),
+  authorize(),
   validateMenuId,
   validateRequest({ body: editBody }),
   requireAppOpen,
@@ -204,7 +207,7 @@ boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocal
       res.locals.operator,
       'menu.update',
     );
-    publishMenu(boothId, menu);
+    await publishMenu(boothId);
     res.json(menu);
   },
 );
@@ -212,7 +215,7 @@ boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocal
 boothOpsRouter.post(
   '/:id/menus/:menuId/image',
   authenticate,
-  authorize(true),
+  authorize(),
   validateMenuId,
   requireAppOpen,
   ...uploadSingleFile(IMAGE_MAX_BYTES),
@@ -225,36 +228,43 @@ boothOpsRouter.post(
     const saved = await saveImage(uploadedFile(req).buffer, { uploadDir, folder: 'menus' });
     const imageUrl = `/files/${saved.path}`;
     try {
-      const menu = await updateMenu(
+      await updateMenu(
         boothId,
         menuId,
         { imageUrl },
         res.locals.operator as Operator,
         'menu.image_update',
       );
-      publishMenu(boothId, menu);
     } catch (error) {
       await rm(path.join(uploadDir, saved.path), { force: true }).catch(() => undefined);
       throw error;
     }
+    await publishMenu(boothId);
     res.json({ imageUrl });
   },
 );
 
-boothOpsRouter.get(
+boothOpsRouter.get<
+  ParamsDictionary,
+  unknown,
+  unknown,
+  ParsedQs,
+  OpsLocals & ValidatedRequestLocals<{ query: typeof paymentsQuery }>
+>(
   '/:id/payments',
   authenticate,
   authorize(),
+  validateRequest({ query: paymentsQuery }),
   requireAppOpen,
   async (_req, res) => {
-    res.json({ items: await readPayments(res.locals.boothId as number) });
+    res.json(await readPayments(res.locals.boothId, res.locals.validated.query));
   },
 );
 
 boothOpsRouter.get(
   '/:id/payments/stream',
   authenticate,
-  authorize(false, true),
+  authorize(true),
   requireAppOpen,
   async (_req, res, next) => {
     await requireBooth(res.locals.boothId as number);

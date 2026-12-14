@@ -23,9 +23,10 @@ it('updates menu statistics and returns masked payment snapshots and booth opera
     [randomUUID()],
   );
   const userId = user.insertId;
-  const operator = { userId, actor: { type: 'user', userId, role: 'class_leader' } } as const;
+  const operator = { actor: { type: 'user', userId, role: 'class_leader' } } as const;
   let boothId: number | undefined;
-  let paymentId: number | undefined;
+  let adminId: number | undefined;
+  const paymentIds: number[] = [];
   try {
     const [booth] = await pool.execute<ResultSetHeader>(
       `INSERT INTO booths (name, type, hidden, open_time, close_time, booth_code)
@@ -58,13 +59,14 @@ it('updates menu statistics and returns masked payment snapshots and booth opera
        VALUES (?, ?, 1, 4000, ?, ?, ?)`,
       [userId, boothId, getSeoulDate(new Date()), randomUUID(), 'a'.repeat(64)],
     );
-    paymentId = payment.insertId;
+    const paymentId = payment.insertId;
+    paymentIds.push(paymentId);
     await pool.execute(
       `INSERT INTO payment_items (payment_id, menu_id, line_no, menu_name, unit_price, quantity, amount)
        VALUES (?, ?, 1, '결제 당시 메뉴', 2000, 2, 4000)`,
       [paymentId, menu.id],
     );
-    expect(await readPayments(boothId)).toMatchObject([
+    expect((await readPayments(boothId, { limit: 1 })).items).toMatchObject([
       {
         id: paymentId,
         no: 1,
@@ -79,6 +81,36 @@ it('updates menu statistics and returns masked payment snapshots and booth opera
       refundCount: 0,
       refundAmount: 0,
     });
+    for (const no of [2, 3]) {
+      const [entry] = await pool.execute<ResultSetHeader>(
+        `INSERT INTO payments
+           (user_id, booth_id, payment_no, total_amount, business_date, idempotency_key, request_hash)
+         VALUES (?, ?, ?, 4000, ?, ?, ?)`,
+        [userId, boothId, no, getSeoulDate(new Date()), randomUUID(), 'b'.repeat(64)],
+      );
+      paymentIds.push(entry.insertId);
+      await pool.execute(
+        `INSERT INTO payment_items (payment_id, menu_id, line_no, menu_name, unit_price, quantity, amount)
+         VALUES (?, ?, 1, '메뉴 A', 2000, 1, 2000), (?, ?, 2, '메뉴 B', 2000, 1, 2000)`,
+        [entry.insertId, menu.id, entry.insertId, menu.id],
+      );
+    }
+    expect(await readPayments(boothId, { limit: 1 })).toMatchObject({
+      items: [{ no: 3, items: [{ name: '메뉴 A' }, { name: '메뉴 B' }] }],
+      nextCursor: '3',
+    });
+    expect(await readPayments(boothId, { limit: 1, cursor: 3 })).toMatchObject({
+      items: [{ no: 2 }],
+      nextCursor: '2',
+    });
+    expect(await readPayments(boothId, { limit: 1, no: 2 })).toMatchObject({
+      items: [{ no: 2 }],
+      nextCursor: null,
+    });
+    expect(await readPayments(boothId, { limit: 1, cursor: 2 })).toMatchObject({
+      items: [{ no: 1 }],
+      nextCursor: null,
+    });
 
     const paused = await changeOrdering(boothId, true, operator);
     expect(paused).toMatchObject({
@@ -91,8 +123,17 @@ it('updates menu statistics and returns masked payment snapshots and booth opera
       pausedAt: null,
       pausedBy: null,
     });
+    const [admin] = await pool.execute<ResultSetHeader>(
+      "INSERT INTO admin_accounts (email, role, user_id) VALUES (?, 'admin', ?)",
+      [`${randomUUID()}@example.com`, userId],
+    );
+    adminId = admin.insertId;
+    const webPause = await changeOrdering(boothId, true, {
+      actor: { type: 'admin_account', adminId, role: 'admin' },
+    });
+    expect(webPause.ops).toMatchObject({ orderingPaused: true, pausedBy: null });
   } finally {
-    if (paymentId !== undefined) {
+    for (const paymentId of paymentIds) {
       await pool.execute('DELETE FROM payment_items WHERE payment_id = ?', [paymentId]);
       await pool.execute('DELETE FROM payments WHERE id = ?', [paymentId]);
     }
@@ -101,6 +142,8 @@ it('updates menu statistics and returns masked payment snapshots and booth opera
       await pool.execute('DELETE FROM menus WHERE booth_id = ?', [boothId]);
       await pool.execute('DELETE FROM booths WHERE id = ?', [boothId]);
     }
+    if (adminId !== undefined)
+      await pool.execute('DELETE FROM admin_accounts WHERE id = ?', [adminId]);
     await pool.execute('DELETE FROM users WHERE id = ?', [userId]);
   }
 });

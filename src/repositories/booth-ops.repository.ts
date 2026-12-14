@@ -13,7 +13,6 @@ import { findBoothOperation } from './booth-operation.repository.js';
 
 export interface Operator {
   actor: AuditActor;
-  userId: number | null;
   requestId?: string;
 }
 
@@ -75,9 +74,10 @@ export function changeOrdering(boothId: number, paused: boolean, operator: Opera
     const before = await requireBooth(boothId, connection);
     const changed = before.orderingPaused !== paused;
     if (changed) {
+      const pausedBy = paused && operator.actor.type === 'user' ? operator.actor.userId : null;
       await connection.execute(
         `UPDATE booths SET ordering_paused = ?, paused_at = ?, paused_by_user_id = ? WHERE id = ?`,
-        [paused, paused ? new Date() : null, paused ? operator.userId : null, boothId],
+        [paused, paused ? new Date() : null, pausedBy, boothId],
       );
       await insertAuditLog(connection, {
         ...operator,
@@ -88,7 +88,11 @@ export function changeOrdering(boothId: number, paused: boolean, operator: Opera
         after: { orderingPaused: paused },
       });
     }
-    return { changed, ops: await readOps(boothId, connection) };
+    return {
+      changed,
+      closeTime: before.closeTime.slice(0, 5),
+      ops: await readOps(boothId, connection),
+    };
   });
 }
 
@@ -127,7 +131,7 @@ export async function requireMenu(
 }
 
 type MenuFields = Omit<BoothMenu, 'id' | 'imageUrl'>;
-type NewMenu = Omit<MenuFields, 'sortOrder'> & { sortOrder?: number | undefined };
+type NewMenu = Omit<MenuFields, 'sortOrder'>;
 
 async function updateMenuStats(connection: PoolConnection, boothId: number): Promise<void> {
   await connection.execute(
@@ -148,7 +152,7 @@ export function createMenu(boothId: number, fields: NewMenu, operator: Operator)
       'SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM menus WHERE booth_id = ? AND deleted_at IS NULL',
       [boothId],
     );
-    const sortOrder = fields.sortOrder ?? Number(orders[0].next_order);
+    const sortOrder = Number(orders[0].next_order);
     const [result] = await connection.execute<ResultSetHeader>(
       `INSERT INTO menus (booth_id, name, description, price, on_sale, sort_order)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -170,7 +174,7 @@ export function createMenu(boothId: number, fields: NewMenu, operator: Operator)
 export function updateMenu(
   boothId: number,
   menuId: number,
-  fields: Partial<{ [K in keyof Omit<BoothMenu, 'id'>]: BoothMenu[K] | undefined }>,
+  fields: Partial<{ [K in keyof Omit<BoothMenu, 'id' | 'sortOrder'>]: BoothMenu[K] | undefined }>,
   operator: Operator,
   action: Extract<AuditAction, 'menu.update' | 'menu.sale_update' | 'menu.image_update'>,
 ) {
@@ -183,7 +187,7 @@ export function updateMenu(
       description: fields.description === undefined ? before.description : fields.description,
       price: fields.price ?? before.price,
       onSale: fields.onSale ?? before.onSale,
-      sortOrder: fields.sortOrder ?? before.sortOrder,
+      sortOrder: before.sortOrder,
       imageUrl: fields.imageUrl === undefined ? before.imageUrl : fields.imageUrl,
     };
     await connection.execute(
@@ -243,17 +247,43 @@ function maskBuyer(name: string | null): string | null {
   return `${chars[0]}${'*'.repeat(chars.length - 2)}${chars.at(-1)}`;
 }
 
-export async function readPayments(boothId: number): Promise<PaymentItem[]> {
+export interface PaymentPageQuery {
+  no?: number | undefined;
+  cursor?: number | undefined;
+  limit: number;
+}
+
+export async function readPayments(boothId: number, query: PaymentPageQuery) {
   await requireBooth(boothId);
+  const conditions = [
+    'booth_id = ?',
+    'business_date = ?',
+    "status = 'completed'",
+    'deleted_at IS NULL',
+  ];
+  const params: (number | string)[] = [boothId, getSeoulDate(new Date())];
+  if (query.no !== undefined) {
+    conditions.push('payment_no = ?');
+    params.push(query.no);
+  }
+  if (query.cursor !== undefined) {
+    conditions.push('payment_no < ?');
+    params.push(query.cursor);
+  }
+  params.push(query.limit + 1);
+
   const [rows] = await getPool().execute<PaymentRow[]>(
     `SELECT p.id, p.payment_no, p.total_amount, p.paid_at, u.name AS buyer_name,
             i.menu_name, i.quantity
-     FROM payments p
+     FROM (
+       SELECT id, user_id, payment_no, total_amount, paid_at
+       FROM payments WHERE ${conditions.join(' AND ')}
+       ORDER BY payment_no DESC, id DESC LIMIT ?
+     ) p
      LEFT JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
      LEFT JOIN payment_items i ON i.payment_id = p.id AND i.deleted_at IS NULL
-     WHERE p.booth_id = ? AND p.business_date = ? AND p.status = 'completed' AND p.deleted_at IS NULL
      ORDER BY p.payment_no DESC, p.id DESC, i.line_no, i.id`,
-    [boothId, getSeoulDate(new Date())],
+    params,
   );
   const payments = new Map<number, PaymentItem>();
   for (const row of rows) {
@@ -274,10 +304,57 @@ export async function readPayments(boothId: number): Promise<PaymentItem[]> {
       payment.items.push({ name: row.menu_name, quantity: row.quantity });
     }
   }
-  return [...payments.values()].map((payment) => ({
+  const items = [...payments.values()].slice(0, query.limit).map((payment) => ({
     ...payment,
     itemsSummary: payment.items
       .map(({ name, quantity }) => (quantity === 1 ? name : `${name} × ${quantity}`))
       .join(' · '),
   }));
+  const last = items.at(-1);
+  return { items, nextCursor: last && payments.size > query.limit ? String(last.no) : null };
+}
+
+interface MenuSnapshotRow extends RowDataPacket {
+  min_price: number | string | null;
+  menu_count: number;
+  id: number | null;
+  name: string;
+  description: string | null;
+  price: number | string;
+  on_sale: number;
+  sort_order: number;
+  image_url: string | null;
+}
+
+export async function readMenuSnapshot(boothId: number) {
+  const [rows] = await getPool().execute<MenuSnapshotRow[]>(
+    `SELECT b.min_price, b.menu_count, m.id, m.name, m.description,
+            m.price, m.on_sale, m.sort_order, m.image_url
+     FROM booths b
+     LEFT JOIN menus m ON m.booth_id = b.id AND m.deleted_at IS NULL
+     WHERE b.id = ? AND b.deleted_at IS NULL
+     ORDER BY m.sort_order, m.id`,
+    [boothId],
+  );
+  const booth = rows[0];
+  if (!booth) throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
+  const menus: BoothMenu[] = [];
+  for (const row of rows) {
+    if (row.id === null) continue;
+    menus.push({
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      price: Number(row.price),
+      onSale: row.on_sale === 1,
+      sortOrder: row.sort_order,
+      imageUrl: row.image_url,
+    });
+  }
+  return {
+    boothId,
+    minPrice: booth.min_price === null ? null : Number(booth.min_price),
+    menuCount: booth.menu_count,
+    menus,
+  };
 }
