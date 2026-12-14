@@ -87,6 +87,10 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `GET /admin/members`         | `?page=1&size=20&classId=8&q=2214&status=verified&accountType=student` → `200` `{ page, size, total, stats, items }` · `400`                                 |
 | `POST /admin/members/verify` | 본문 `{ "userIds": [1051, 1052] }` → `200` `{ "verified": 2, "alreadyVerified": 1 }` · CSRF 필요 · `400`                                                     |
 | `GET /admin/members/export`  | `200` `text/csv` (BOM · 한국어 헤더) — 목록과 같은 필터                                                                                                      |
+| `GET /admin/settings`        | `200` 바자회 설정 (기간 · 앱 공개 · 입금 계좌 · 입금자명 규칙 · 한도 · QR 정책 · 수정자) · 백오피스 세션 + 관리자 · 선생님만 (`403` `NOT_ADMIN`)             |
+| `PATCH /admin/settings`      | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                  |
+| `GET /admin/group-mapping`   | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                   |
+| `PUT /admin/group-mapping`   | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`  |
 | 없는 경로                    | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
 | 잘못된 본문                  | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
 
@@ -244,6 +248,27 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - `role` · `scope` 는 토큰 · 세션에 넣지 않고 **요청마다** DB 에서 다시 계산해요. (SRV-09 `computeAdminScope` · `loadAdminScope`) 그래서 담당 부스 · 반이나 반장 플래그가 바뀌면 다음 요청부터 바로 반영돼요.
   - `name` 은 **항상 문자열**이에요. (API 문서 `AdminMe.name`) DB 이름(`admin_accounts.name`)은 비어 있을 수 있어서(DB-07), 계정에 이름이 없으면(null · 공백) **이메일을 대신** 넣어요. 로그인 응답도 같은 규칙(`toAdminProfile`)을 써요.
 - 라우터는 `/admin/auth/google` · `/admin/auth/logout` · `/admin/me` 라서 `routes/index.ts` 에 루트로 붙여요. 뒤에 붙는 백오피스 라우터(`/admin/booths` 등)는 각자 `requireAdminSession` · `loadAdminScope` 를 붙이면 돼요.
+
+### 설정 · Google 그룹 연결 (SRV-42)
+
+백오피스(관리자 웹)에서는 **관리자 · 선생님**만 써요. 반장이 부르면 `403 NOT_ADMIN` 이고, 바꾸는 요청(`PATCH` · `PUT`)은 세션 쿠키와 함께 `Origin` · `X-CSRF-Token` 이 맞아야 해요. (SRV-06 · SRV-09)
+
+- `GET /admin/settings` — 바자회 설정 한 벌을 돌려줘요. `eventStartDate` · `eventEndDate` 는 `YYYY-MM-DD`, `defaultOpenTime` · `defaultCloseTime` 은 `HH:mm` 이고, 금액 한도(`chargeMax` · `balanceLimit`)는 제한이 없으면 `null` 이에요. `depositAccount` 는 지금 쓰는 계좌 `{ id, bank, accountNo, holder }` (없으면 `null`), `updatedBy` 는 마지막으로 저장한 관리자 `{ adminId, name }` (한 번도 저장하지 않았으면 `null`) 예요. `name` 은 항상 문자열이고, 관리자 계정에 이름이 없으면 이메일을 써요. (API 응답 `AdminRef.name` 계약)
+- `PATCH /admin/settings` — 바꿀 값만 보내고, 보내지 않은 값은 그대로 둬요. **API 문서에 본문 표가 없어 응답 필드에 맞춰 정했어요.**
+  - `eventName` · `eventStartDate` · `eventEndDate` · `defaultOpenTime` · `defaultCloseTime` · `appOpen` · `depositorNameRule` · `depositorNameRuleWithCode` · `chargeMin` · `chargeMax` · `balanceLimit` · `refundWindowHours` · `dailyPaymentNoReset` · `blockOldQr`
+  - 입금 계좌는 두 방법 중 **하나만** 보내요. `depositAccountId` 는 이미 등록된 계좌로 바꾸고(없는 id 면 `400`, `null` 이면 계좌 없음), `depositAccount` `{ bank, accountNo, holder }` 는 그 계좌로 바꿔요. 보낸 (은행, 계좌번호)가 지금 계좌가 아닌 **살아 있는 다른 계좌**와 같으면 새 행을 만들지 않고 그 계좌를 골라요. (ERD 서버 규칙 46 — 살아 있는 (은행, 계좌번호)는 하나만) 이전 계좌는 지우지 않고 이력으로 남겨요. (`GET /admin/deposit-accounts` 에 `current: false` 로 보여요)
+  - 값 사이의 약속은 **보낸 값 + 지금 값 + 계좌 변경을 합친 최종 설정**으로 보고, 어긋나면 `400 VALIDATION_FAILED` + `fields` 를 돌려주고 설정 · 계좌 · 관리 기록을 하나도 바꾸지 않아요.
+    - 행사 시작일이 종료일보다 늦을 수 없어요.
+    - 운영 시작 시간(`defaultOpenTime`) < 종료 시간(`defaultCloseTime`) — 같은 시각도 안 돼요.
+    - `chargeMax` · `balanceLimit` 은 `chargeMin` 보다 작을 수 없고, 둘 다 유한하면 `balanceLimit` ≥ `chargeMax` 예요.
+    - `appOpen` 이 `true` 면 살아 있는 입금 계좌가 꼭 있어요. (앱을 공개한 채로 계좌를 비울 수 없어요)
+  - 입금자명 규칙은 두 규칙을 따로 검사해요. 학생용 `depositorNameRule` 은 `{studentNo}` 가 필수, 코드용 `depositorNameRuleWithCode` 는 `{depositCode}` 가 필수이고, `{name}` 은 둘 다 선택이에요. 두 규칙은 서로의 식별자를 쓰지 않아요. (학생용에 `{depositCode}`, 코드용에 `{studentNo}` 는 `400`)
+  - 저장은 설정 1행을 `FOR UPDATE` 로 잠근 뒤 관리 기록 `settings.update`(누가 · 전후 값 · 요청 ID)와 **같은 트랜잭션**에서 해요. (SRV-14) 커밋이 끝나면 공개 설정 캐시(`settings:public`)를 지워서 `GET /settings/public` 이 바뀐 값을 바로 내려줘요. (SRV-20)
+- `GET /admin/group-mapping` — 반 그룹 `{ class: { id, grade, classNo, name }, groupEmail, lastMemberCount }` 와 선생님 그룹 `{ groupEmail, displayName, lastMemberCount }` 를 돌려줘요. `lastMemberCount` 는 그 그룹으로 연결된 학교 명부 인원(`school_members.google_group_id`)이에요.
+- `PUT /admin/group-mapping` — **보낸 배열만** 통째로 바꿔요. 배열을 빼면 그 종류는 지금 연결을 그대로 둬요. `classGroups` 는 `{ classId, groupEmail }`, `teacherGroups` 는 `{ groupEmail, displayName }` 이고, 빈 배열을 보내면 그 종류를 모두 해제해요.
+  - 같은 반 · 같은 그룹 이메일이 두 번 나오면 `400` 이에요. 반 그룹은 반(`classId`)으로 맞추고, 선생님 그룹은 이메일로 맞춰요. 목록에서 빠진 연결은 지워요. (`deleted_at` 만 채워서 동기화 기록이 가리키는 행은 남겨요)
+  - 없는 반 · 이미 다른 연결이 쓰는 이메일은 `400` (`fields`) 이고, 바뀐 연결마다 관리 기록 `google_group.create` · `google_group.update` · `google_group.delete` 를 남겨요. (SRV-14)
+  - 교체는 설정 1행(`bazaar_settings`)을 `FOR UPDATE` 로 **먼저 잠근 뒤** 지금 매핑을 다시 읽어서 해요. 매핑이 비어 있어도 공통 잠금점이 있어 두 요청이 직렬화되고, 같은 이메일 행이 둘 생기지 않아요. (ERD 서버 규칙 38)
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
