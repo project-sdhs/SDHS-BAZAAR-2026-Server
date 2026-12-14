@@ -115,6 +115,18 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - `depositor_name_normalized` 는 은행 CSV 와 맞출 때 쓰는 값이에요. ERD 서버 규칙 6에 따라 공백과 괄호 `(){}[]` 를 지우고 영문은 대문자로 저장해요. (`V0001 (Test)` → `V0001TEST`) `src/utils/depositor-name.ts` 의 `normalizeDepositorName()` 하나를 SRV-27 입금 매칭(은행 CSV)도 그대로 써요.
 - `GET /credits/charge/{id}` — 내 충전 요청 한 건을 위와 같은 모양으로 돌려줘요. 없거나 다른 사람 요청이면 `404` `NOT_FOUND`, `id` 가 1 이상의 정수가 아니면 `400` `VALIDATION_FAILED` (`fields.id`) 예요.
 
+### 입금 CSV · 충전 수동 확인 (SRV-40)
+
+아래 백오피스 API 는 관리자 세션이 필요하고, `canReviewCharges` 권한을 확인해요. 쓰기 요청은 관리자 Origin · CSRF 검사도 거쳐요.
+
+- `POST /admin/deposits/import` — `multipart/form-data` 로 `file` CSV 와 `depositAccountId` 를 보내요. UTF-8 CSV 의 필수 열은 `입금일시`, `입금자명`, `금액` 이고, `거래번호` · `은행거래번호` · `보낸은행` · `은행` 은 선택 열이에요.
+  - 날짜는 시간대가 포함된 ISO 8601 또는 `YYYY-MM-DD HH:mm[:ss]` 형식이에요. 시간대가 없는 값은 한국 시간으로 읽어 UTC 에 저장해요. 금액은 양의 정수이며 쉼표와 끝의 `원` 표기를 허용해요.
+  - 계좌별 같은 CSV SHA-256 재업로드와 이미 등록된 거래번호는 건너뛰어요. 거래번호가 없는 동일한 입금 행은 `identical_line_seq` 로 구분해 보존해요.
+  - 반환값은 `{ id, depositAccountId, importedCount, skippedCount, errorCount, errors: [{ line, message }] }` 예요. 줄 형식·값 오류는 해당 줄만 건너뛰고 나머지 행은 저장해요. 파일 전체 형식 오류는 요청 전체를 거절해요.
+- `GET /admin/charges/review?status=needs_review&limit=50` — 확인 대기 충전 요청을 조회해요. `status` 는 `pending` 또는 `needs_review`, `limit` 은 1~100 이에요.
+- `POST /admin/charges/{id}/approve` — 본문 `{ "bankDepositId": 123 }` 로 승인할 입금을 지정해요. 요청·입금의 계좌와 금액이 일치하고 입금이 다른 요청에 연결되지 않았을 때만 승인해요. 크레딧 원장·잔액·승인·감사 로그는 한 트랜잭션으로 처리해요.
+- `POST /admin/charges/{id}/reject` — 본문 `{ "reason": "입금 내역 확인 불가" }` 로 대기 또는 확인 대기 요청을 반려해요. 승인·반려 모두 처리 관리자와 감사 로그를 기록해요.
+
 ### 지도 마커 · 건물 · 층 · 구역 (SRV-24)
 
 `GET /booths/map` 은 앱 로그인(`Authorization: Bearer <accessToken>`)이 필요하고, 앱이 공개되지 않았으면 `503` `APP_NOT_OPEN` 이에요. `GET /booths/locations` 는 앱 토큰과 **백오피스 세션 쿠키(`sid`)** 를 모두 받아요. (백오피스 위치 드롭다운도 이 API 를 써요)
