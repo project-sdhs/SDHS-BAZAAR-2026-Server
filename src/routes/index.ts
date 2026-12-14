@@ -7,6 +7,7 @@ import { boothMapRouter } from './booth-map.routes.js';
 import { boothPopularRouter } from './booth-popular.routes.js';
 import { boothRouter } from './booth.routes.js';
 import { chargeRouter } from './charge.routes.js';
+import { classMemberRouter } from './class-member.routes.js';
 import { creditRouter } from './credit.routes.js';
 import { healthRouter } from './health.routes.js';
 import { publicSettingsRouter } from './public-settings.routes.js';
@@ -20,6 +21,9 @@ router.use('/auth', authRouter);
 router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 router.use('/users', usersRouter);
+
+// 반 인원 · 캐셔 지정 · 학생 확인 (SRV-29)
+router.use('/classes', classMemberRouter);
 
 // 부스 목록 · 추천 (SRV-21)
 router.use('/booths', boothRouter);
