@@ -8,6 +8,7 @@ import type {
   BoothMenu,
   BoothStaff,
   BoothStaffRole,
+  BoothSummary,
   BoothStatus,
   BoothType,
 } from '../models/booth-detail.model.js';
@@ -21,7 +22,7 @@ import { computeBoothStatus } from '../services/booth-operation.service.js';
  * - 운영진은 그 반의 반장 + 그 부스의 캐셔예요.
  */
 
-interface BoothDetailRow extends RowDataPacket {
+export interface BoothDetailRow extends RowDataPacket {
   id: number;
   name: string;
   class_id: number | null;
@@ -69,8 +70,8 @@ interface IdRow extends RowDataPacket {
   id: number;
 }
 
-/** 부스 한 건 (반 · 위치 포함). 앱에 공개하는 부스만 골라요. */
-const SELECT_DETAIL = `
+/** 목록과 상세가 공유하는 부스, 반, 위치 조회. */
+export const SELECT_BOOTH = `
   SELECT
     b.id,
     b.name,
@@ -184,7 +185,7 @@ function toBoothLocation(row: BoothDetailRow): BoothLocation | null {
   };
 }
 
-function toBoothDetail(row: BoothDetailRow, staff: BoothStaff[], now: Date): BoothDetail {
+export function toBoothSummary(row: BoothDetailRow, now: Date): BoothSummary {
   return {
     id: row.id,
     name: row.name,
@@ -209,8 +210,6 @@ function toBoothDetail(row: BoothDetailRow, staff: BoothStaff[], now: Date): Boo
     minPrice: row.min_price === null ? null : Number(row.min_price),
     menuCount: row.menu_count,
     imageUrl: row.image_url,
-    description: row.description,
-    staff,
   };
 }
 
@@ -253,7 +252,7 @@ export async function findDetailById(
   now: Date = new Date(),
 ): Promise<BoothDetail | null> {
   const [rows] = await getPool().execute<BoothDetailRow[]>(
-    `${SELECT_DETAIL}
+    `${SELECT_BOOTH}
      WHERE b.id = ?
        AND b.deleted_at IS NULL
        AND b.hidden = FALSE
@@ -266,7 +265,11 @@ export async function findDetailById(
     return null;
   }
 
-  return toBoothDetail(row, await findStaff(row.id, row.class_id), now);
+  return {
+    ...toBoothSummary(row, now),
+    description: row.description,
+    staff: await findStaff(row.id, row.class_id),
+  };
 }
 
 /** 앱에 공개하는 부스인지 확인해 그 id 를 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요. */
