@@ -8,6 +8,7 @@ import { boothPopularRouter } from './booth-popular.routes.js';
 import { boothRouter } from './booth.routes.js';
 import { chargeRouter } from './charge.routes.js';
 import { creditRouter } from './credit.routes.js';
+import { depositReviewRouter } from './deposit-review.routes.js';
 import { healthRouter } from './health.routes.js';
 import { publicSettingsRouter } from './public-settings.routes.js';
 import { usersRouter } from './users.routes.js';
@@ -43,3 +44,5 @@ router.use('/booths', boothDetailRouter);
 router.use(chargeRouter);
 // 크레딧 잔액은 /me/credit, 거래 내역은 /transactions 라서 루트에 붙여요. (SRV-25)
 router.use(creditRouter);
+// 입금 CSV 등록 · 충전 요청 수동 확인 (SRV-40)
+router.use(depositReviewRouter);
