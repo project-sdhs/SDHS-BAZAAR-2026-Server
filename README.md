@@ -201,6 +201,25 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - 페이지는 **(시각, id) 내림차순**이고, `cursor` 는 그 두 값과 출처를 담은 **base64url** 이에요. 같은 밀리초에 원장과 충전 요청이 섞여도 다음 페이지가 빠지거나 겹치지 않아요. cursor 모양 · 값이 틀리면 `400` (`fields.cursor`) 이에요.
   - 쿼리가 틀리면 `400 VALIDATION_FAILED` 이고 `fields` 에 칸별 이유가 붙어요. (예: `fields.type`, `fields.limit`, `fields.cursor`)
 
+### 백오피스 인증 (SRV-33)
+
+백오피스(관리자 웹)가 Google 로 로그인하고, 새로고침 뒤에도 세션 · 담당 범위를 다시 받는 API 예요. 세션은 SRV-06 의 Redis 세션(`sid` 쿠키, 12시간)과 CSRF 토큰을 그대로 써요.
+
+- `POST /admin/auth/google` — 본문 `{ "idToken": "…" }`(백오피스 화면이 Google 로그인 SDK 에서 받은 ID 토큰) 하나로 로그인해요.
+  - 응답 `200`: `{ "id": 7, "name": "이재원", "email": "jaewon@example.com", "role": "class_leader", "scope": { "all": false, "boothIds": [23], "canReviewPayments": false, "canReviewCharges": false }, "csrfToken": "9c1f…" }`
+  - 성공하면 `sid` 쿠키(httpOnly · secure · SameSite=Lax · 12시간)를 심어요. 다시 로그인하면 세션을 새로 만들어 **새 `sid`·`csrfToken` 을 발급하고, 요청 쿠키에 실려 온 이전 세션(그 브라우저의 `sid`)은 폐기**해요. 폐기한 `sid` 로는 `GET /admin/me` 가 `401` 이에요. 같은 관리자의 **다른 기기 세션은 그대로** 살아 있어요. (여러 기기에서 동시에 쓸 수 있게) 로그인이 실패하면(401·403) 이전 세션은 지우지 않아요.
+  - 토큰 검증은 앱 로그인(SRV-18)과 같은 `social-token.service` 를 쓰지만, audience 는 **백오피스 웹 클라이언트 ID**(`GOOGLE_WEB_CLIENT_IDS`)만 허용해요. 서명·만료는 그대로 확인하고, 웹 클라이언트가 아닌 모바일·iOS·다른 앱의 audience 토큰은 `401 UNAUTHORIZED` 예요. 잘못됐거나 만료여도 `401 UNAUTHORIZED`.
+  - 구글 계정의 **이메일이 없거나 확인되지 않았으면**(`email_verified`) `401 UNAUTHORIZED` 예요.
+  - 확인한 이메일의 **관리자 계정이 없거나 삭제 · 사용 중지(`disabled_at`)됐으면** `403 NOT_ADMIN` 이에요. 명부(`school_members`)에 있다는 것만으로는 로그인되지 않고, `admin_accounts` 행이 있어야 해요. (DB-07 · SRV-09)
+  - 로그인하면 `admin_accounts.last_login_at` 을 남겨요. (Redis 세션과 따로 DB 에 기록)
+  - `idToken` 이 없거나 비었거나 문자열이 아니면 `400 VALIDATION_FAILED` (`fields.idToken`), 1분에 300번을 넘기면 `429 RATE_LIMITED` (`Retry-After`) 예요. (SRV-12 로그인 정책)
+  - 세션이 아직 없어서 `requireAdminOrigin` 으로 Origin(없으면 Referer)만 확인해요. `ADMIN_WEB_ORIGINS` 의 주소가 아니면 `403 FORBIDDEN` 이고, 토큰을 확인하기 전에 막아요.
+- `POST /admin/auth/logout` — 지금 세션 하나를 지우고 `sid` 쿠키도 지워요. `204`(본문 없음). 세션이 없거나 만료면 `401 UNAUTHORIZED`, Origin · `X-CSRF-Token` 이 맞지 않으면 `403 FORBIDDEN` 이에요.
+- `GET /admin/me` — 로그인 응답과 같은 모양(`id` · `name` · `email` · `role` · `scope` · `csrfToken`)을 돌려줘요. 새로고침한 화면이 이 API 로 세션과 CSRF 토큰을 다시 받아요. 세션이 없으면 `401 UNAUTHORIZED`.
+  - `role` · `scope` 는 토큰 · 세션에 넣지 않고 **요청마다** DB 에서 다시 계산해요. (SRV-09 `computeAdminScope` · `loadAdminScope`) 그래서 담당 부스 · 반이나 반장 플래그가 바뀌면 다음 요청부터 바로 반영돼요.
+  - `name` 은 **항상 문자열**이에요. (API 문서 `AdminMe.name`) DB 이름(`admin_accounts.name`)은 비어 있을 수 있어서(DB-07), 계정에 이름이 없으면(null · 공백) **이메일을 대신** 넣어요. 로그인 응답도 같은 규칙(`toAdminProfile`)을 써요.
+- 라우터는 `/admin/auth/google` · `/admin/auth/logout` · `/admin/me` 라서 `routes/index.ts` 에 루트로 붙여요. 뒤에 붙는 백오피스 라우터(`/admin/booths` 등)는 각자 `requireAdminSession` · `loadAdminScope` 를 붙이면 돼요.
+
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
 ### 크레딧 조정 (SRV-39)
@@ -302,7 +321,7 @@ const paymentId = await withTransaction(async (connection) => {
 
 - import 경로 끝에는 `.js`를 붙여요 (예: `import { createApp } from './app.js'`). ESM 규칙이라 `.ts` 파일이어도 `.js`로 씁니다.
 - 환경 변수를 추가하면 `src/config/env.ts`와 `.env.example`을 같이 고쳐요. `.env`는 git에 올리지 않아요.
-- `JWT_ACCESS_SECRET` · `GOOGLE_CLIENT_IDS` · `APPLE_CLIENT_IDS` 는 DB 없이 도는 테스트에서도 쓸 수 있게 `src/config/auth.ts` · `src/config/social.ts` 에서 필요한 순간에 읽어요. (`ADMIN_WEB_ORIGINS` 도 `src/config/admin.ts` 에서 읽어요)
+- `JWT_ACCESS_SECRET` · `GOOGLE_CLIENT_IDS` · `GOOGLE_WEB_CLIENT_IDS` · `APPLE_CLIENT_IDS` 는 DB 없이 도는 테스트에서도 쓸 수 있게 `src/config/auth.ts` · `src/config/social.ts` 에서 필요한 순간에 읽어요. (`ADMIN_WEB_ORIGINS` 도 `src/config/admin.ts` 에서 읽어요)
 - `package.json`의 `overrides.vite`는 npm 10에서 vitest 설치가 실패하는 문제를 피하려고 넣은 설정이에요. 지우지 마세요.
 
 ## 브랜치 · PR 규칙

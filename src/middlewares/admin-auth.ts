@@ -75,6 +75,14 @@ function readCookie(header: string | undefined, name: string): string | undefine
   return undefined;
 }
 
+/**
+ * 요청 쿠키의 세션 id(sid). 없으면 undefined.
+ * 로그인(POST /admin/auth/google)이 이 브라우저의 **이전 세션을 폐기**할 때 써요. (SRV-33)
+ */
+export function readAdminSessionCookie(req: Request): string | undefined {
+  return readCookie(req.headers.cookie, ADMIN_SESSION_COOKIE);
+}
+
 /** 요청이 어느 사이트에서 왔는지: Origin 헤더, 없으면 Referer 의 origin */
 function requestOrigin(req: Request): string | undefined {
   const origin = req.get('origin');
@@ -155,7 +163,7 @@ export const requireAdminSession: RequestHandler<
   ParsedQs,
   AdminAuthLocals
 > = async (req, res, next) => {
-  const sessionId = readCookie(req.headers.cookie, ADMIN_SESSION_COOKIE);
+  const sessionId = readAdminSessionCookie(req);
   if (!sessionId || !SESSION_ID.test(sessionId)) {
     throw new UnauthorizedError();
   }
