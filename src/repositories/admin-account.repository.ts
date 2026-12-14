@@ -78,6 +78,16 @@ export async function findByEmail(email: string): Promise<AdminAccount | null> {
   return rows.length > 0 ? toAdminAccount(rows[0]) : null;
 }
 
+/** 백오피스 로그인한 시각을 남겨요. (SRV-33 · 로그인 기록은 Redis 세션과 따로 DB 에 남겨요) */
+export async function updateLastLogin(id: number): Promise<void> {
+  await getPool().execute(
+    `UPDATE admin_accounts
+     SET last_login_at = CURRENT_TIMESTAMP(3)
+     WHERE id = ? AND deleted_at IS NULL`,
+    [id],
+  );
+}
+
 /**
  * 이 앱 회원과 연결된 반장 웹 계정을 꺼요. (SRV-19 계정 삭제)
  *

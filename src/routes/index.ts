@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { adminAuthRouter } from './admin-auth.routes.js';
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
@@ -20,6 +21,10 @@ router.use('/auth', authRouter);
 router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 router.use('/users', usersRouter);
+
+// 백오피스 인증 (SRV-33)
+// `/admin/auth/google` · `/admin/auth/logout` · `/admin/me` 는 앞에 `/admin` 이 붙어 있어서 루트에 붙여요.
+router.use(adminAuthRouter);
 
 // 부스 목록 · 추천 (SRV-21)
 router.use('/booths', boothRouter);
