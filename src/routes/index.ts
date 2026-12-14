@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { adminMemberRouter } from './admin-member.routes.js';
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
@@ -43,3 +44,7 @@ router.use('/booths', boothDetailRouter);
 router.use(chargeRouter);
 // 크레딧 잔액은 /me/credit, 거래 내역은 /transactions 라서 루트에 붙여요. (SRV-25)
 router.use(creditRouter);
+
+// 회원 · 학교 명부 (SRV-36)
+// `/admin/classes` · `/admin/members` 는 앞에 `/admin` 이 붙어 있어서 루트에 붙여요.
+router.use(adminMemberRouter);
