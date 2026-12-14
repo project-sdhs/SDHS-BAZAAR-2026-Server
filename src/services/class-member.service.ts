@@ -1,3 +1,5 @@
+import type { PoolConnection } from 'mysql2/promise';
+
 import { withTransaction } from '../db/transaction.js';
 import type { AppRole } from '../models/app-scope.model.js';
 import {
@@ -10,7 +12,7 @@ import * as auditLogRepository from '../repositories/audit-log.repository.js';
 import * as classMemberRepository from '../repositories/class-member.repository.js';
 import type { ClassMemberRecord } from '../repositories/class-member.repository.js';
 import * as classRepository from '../repositories/class.repository.js';
-import { ConflictError, NotFoundError } from '../utils/http-error.js';
+import { ConflictError, ForbiddenError, NotFoundError } from '../utils/http-error.js';
 
 /**
  * SRV-29: 반 인원 목록 · 캐셔 지정 · 해제 · 학생 확인
@@ -62,6 +64,25 @@ export async function listClassMembers(classId: number): Promise<ClassMemberList
   };
 }
 
+/**
+ * 대상 회원 행을 잠그고(FOR UPDATE) 이 반 학생인지 확인해요. 아니면 404.
+ * 사용자 행을 가장 먼저 잠가서, 결제(사용자 → 부스)와 잠금 순서를 맞춰요.
+ */
+async function lockAndFindMember(
+  classId: number,
+  userId: number,
+  connection: PoolConnection,
+): Promise<ClassMemberRecord> {
+  const locked = await classMemberRepository.lockUser(userId, connection);
+  const member = locked
+    ? await classMemberRepository.findMember(classId, userId, connection)
+    : null;
+  if (member === null) {
+    throw new NotFoundError({ message: '이 반 학생이 아니에요.' });
+  }
+  return member;
+}
+
 export interface SetMemberRoleOptions {
   classId: number;
   userId: number;
@@ -73,12 +94,13 @@ export interface SetMemberRoleOptions {
 /**
  * POST /classes/{id}/members/{userId}/role — 캐셔 지정(cashier) · 해제(student)
  *
- * 한 트랜잭션에서
- * 1. 이 반의 부스 행을 잠그고 (부스가 없으면 409)
- * 2. 대상이 이 반 학생인지 확인하고 (아니면 404)
- * 3. 지정: 반장이면 409 · 이미 캐셔면 그대로 · 부스당 10명이 차면 409 → 지정
+ * 한 트랜잭션에서 (잠금 순서는 결제와 같게 사용자 → 부스, ERD 규칙 2 · 33)
+ * 1. 대상 회원 행을 먼저 잠그고, 이 반 학생인지 확인하고 (아니면 404)
+ * 2. 대상이 반장이면 403 (반장의 역할은 이 API 로 바꾸지 않아요)
+ * 3. 이 반의 부스 행을 잠그고 (부스가 없으면 409)
+ * 4. 지정: 이미 캐셔면 그대로 · 부스당 10명이 차면 409 → 지정
  *    해제: 캐셔가 아니면 그대로 → 해제
- * 4. 관리 기록(booth.cashier_update)
+ * 5. 관리 기록(booth.cashier_update)
  * 같은 요청을 다시 보내도 결과가 같아요. (이미 그 상태면 바꾸지 않고 기록도 남기지 않음)
  */
 export async function setMemberRole({
@@ -89,24 +111,20 @@ export async function setMemberRole({
   requestId,
 }: SetMemberRoleOptions): Promise<ClassMember> {
   return withTransaction(async (connection) => {
+    // 결제가 사용자 → 부스 순서로 잠그니까, 여기서도 사용자를 먼저 잠가요. (반대면 교착)
+    const member = await lockAndFindMember(classId, userId, connection);
+    if (member.isClassLeader) {
+      throw new ForbiddenError({ message: '반장의 역할은 바꿀 수 없어요.' });
+    }
+
     const [boothId] = await classMemberRepository.lockClassBoothIds(classId, connection);
     if (boothId === undefined) {
       throw new ConflictError({ message: '이 반의 부스가 아직 없어서 캐셔를 지정할 수 없어요.' });
     }
 
-    const member = await classMemberRepository.findMember(classId, userId, connection);
-    if (member === null) {
-      throw new NotFoundError({ message: '이 반 학생이 아니에요.' });
-    }
-
     const cashierId = await classMemberRepository.findActiveCashierId(boothId, userId, connection);
 
     if (role === 'cashier') {
-      if (member.isClassLeader) {
-        throw new ConflictError({
-          message: '반장은 이미 부스를 운영해서 캐셔로 지정할 수 없어요.',
-        });
-      }
       if (cashierId !== null) {
         return toClassMember(member);
       }
@@ -171,10 +189,7 @@ export async function verifyMember({
   requestId,
 }: VerifyMemberOptions): Promise<ClassMember> {
   return withTransaction(async (connection) => {
-    const member = await classMemberRepository.findMember(classId, userId, connection);
-    if (member === null) {
-      throw new NotFoundError({ message: '이 반 학생이 아니에요.' });
-    }
+    const member = await lockAndFindMember(classId, userId, connection);
     if (member.verifiedAt !== null) {
       return toClassMember(member);
     }
@@ -182,7 +197,7 @@ export async function verifyMember({
     await classMemberRepository.markVerified(userId, actor.userId, connection);
     const verified = await classMemberRepository.findMember(classId, userId, connection);
     if (verified === null || verified.verifiedAt === null) {
-      // 위에서 잠근 행이라 나올 수 없어요. (DB 가 이상한 경우)
+      // 위에서 잠근 회원이라 나올 수 없어요. (DB 가 이상한 경우)
       throw new ConflictError({ message: '학생 확인을 처리하지 못했어요.' });
     }
 

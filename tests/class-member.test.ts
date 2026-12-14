@@ -12,6 +12,7 @@ const fakeUsers = vi.hoisted(() => ({ findById: vi.fn() }));
 const fakeClasses = vi.hoisted(() => ({ findById: vi.fn(), findAll: vi.fn() }));
 const fakeMembers = vi.hoisted(() => ({
   findMembersByClassId: vi.fn(),
+  lockUser: vi.fn(),
   findMember: vi.fn(),
   lockClassBoothIds: vi.fn(),
   countActiveCashiers: vi.fn(),
@@ -130,6 +131,7 @@ beforeEach(() => {
   fakePublicSettings.getPublicSettings.mockResolvedValue({ appOpen: true });
   fakeClasses.findById.mockResolvedValue({ id: 8, grade: 2, classNo: 3 });
   fakeMembers.lockClassBoothIds.mockResolvedValue([23]);
+  fakeMembers.lockUser.mockResolvedValue(true);
   fakeMembers.findMember.mockResolvedValue(record());
   fakeMembers.findActiveCashierId.mockResolvedValue(null);
   fakeMembers.countActiveCashiers.mockResolvedValue(2);
@@ -267,7 +269,12 @@ describe('POST /classes/{id}/members/{userId}/role', () => {
       verified: false,
       verifiedAt: null,
     });
+    expect(fakeMembers.lockUser).toHaveBeenCalledWith(STUDENT_ID, connection);
     expect(fakeMembers.lockClassBoothIds).toHaveBeenCalledWith(8, connection);
+    // 결제와 같은 잠금 순서: 사용자 → 부스 (ERD 규칙 2 · 33)
+    expect(fakeMembers.lockUser.mock.invocationCallOrder[0]).toBeLessThan(
+      fakeMembers.lockClassBoothIds.mock.invocationCallOrder[0],
+    );
     expect(fakeMembers.insertCashier).toHaveBeenCalledWith(23, STUDENT_ID, LEADER_ID, connection);
     expect(fakeAudit.insertAuditLog).toHaveBeenCalledWith(connection, {
       actor: { type: 'user', userId: LEADER_ID, role: 'class_leader' },
@@ -338,14 +345,33 @@ describe('POST /classes/{id}/members/{userId}/role', () => {
     expect(fakeMembers.insertCashier).not.toHaveBeenCalled();
   });
 
-  it('반장 본인 · 부스 없는 반은 409, 이 반 학생이 아니면 404', async () => {
-    fakeMembers.findMember.mockResolvedValue(record({ isClassLeader: true }));
-    const leader = await request(app)
-      .post(path)
+  it('대상이 반장이면 cashier · student 둘 다 403 FORBIDDEN, 아무것도 바꾸지 않는다', async () => {
+    fakeMembers.findMember.mockResolvedValue(
+      record({ userId: LEADER_ID, isClassLeader: true, isCashier: true }),
+    );
+    // 본인(반장)을 대상으로 보내도 마찬가지예요.
+    const leaderPath = `/classes/8/members/${LEADER_ID}/role`;
+
+    const toCashier = await request(app)
+      .post(leaderPath)
       .set(await as(LEADER_ID))
       .send({ role: 'cashier' });
+    const toStudent = await request(app)
+      .post(leaderPath)
+      .set(await as(LEADER_ID))
+      .send({ role: 'student' });
 
-    fakeMembers.findMember.mockResolvedValue(record());
+    expect(toCashier.status).toBe(403);
+    expect(toCashier.body).toMatchObject({ code: 'FORBIDDEN', requestId: anyString });
+    expect(toStudent.status).toBe(403);
+    expect(toStudent.body).toMatchObject({ code: 'FORBIDDEN' });
+    expect(fakeMembers.lockClassBoothIds).not.toHaveBeenCalled();
+    expect(fakeMembers.insertCashier).not.toHaveBeenCalled();
+    expect(fakeMembers.deleteCashier).not.toHaveBeenCalled();
+    expect(fakeAudit.insertAuditLog).not.toHaveBeenCalled();
+  });
+
+  it('부스 없는 반은 409, 이 반 학생이 아니거나 없는 회원이면 404', async () => {
     fakeMembers.lockClassBoothIds.mockResolvedValue([]);
     const noBooth = await request(app)
       .post(path)
@@ -359,10 +385,17 @@ describe('POST /classes/{id}/members/{userId}/role', () => {
       .set(await as(LEADER_ID))
       .send({ role: 'cashier' });
 
-    expect(leader.status).toBe(409);
+    fakeMembers.lockUser.mockResolvedValue(false);
+    const noUser = await request(app)
+      .post(path)
+      .set(await as(LEADER_ID))
+      .send({ role: 'student' });
+
     expect(noBooth.status).toBe(409);
     expect(notMember.status).toBe(404);
+    expect(noUser.status).toBe(404);
     expect(fakeMembers.insertCashier).not.toHaveBeenCalled();
+    expect(fakeMembers.deleteCashier).not.toHaveBeenCalled();
   });
 
   it('캐셔 지정은 반장만: 담당 선생님 · 학생은 403', async () => {
@@ -419,6 +452,7 @@ describe('POST /classes/{id}/members/{userId}/verify', () => {
       verified: true,
       verifiedAt: '2026-10-23T00:40:00.000Z',
     });
+    expect(fakeMembers.lockUser).toHaveBeenCalledWith(STUDENT_ID, connection);
     expect(fakeMembers.markVerified).toHaveBeenCalledWith(STUDENT_ID, TEACHER_ID, connection);
     expect(fakeAudit.insertAuditLog).toHaveBeenCalledWith(connection, {
       actor: { type: 'user', userId: TEACHER_ID, role: 'teacher' },

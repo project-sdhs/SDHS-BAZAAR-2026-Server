@@ -81,8 +81,24 @@ export async function findMembersByClassId(classId: number): Promise<ClassMember
 }
 
 /**
+ * 회원 행을 잠가요. (FOR UPDATE, 없거나 탈퇴했으면 false)
+ * 결제처럼 사용자 → 부스 순서로 잠그려고, 트랜잭션에서 가장 먼저 불러요. (ERD 규칙 2 · 33)
+ */
+export async function lockUser(userId: number, connection: PoolConnection): Promise<boolean> {
+  const [rows] = await connection.execute<IdRow[]>(
+    `SELECT id
+     FROM users
+     WHERE id = ?
+       AND deleted_at IS NULL
+     FOR UPDATE`,
+    [userId],
+  );
+  return rows.length > 0;
+}
+
+/**
  * 이 반 인원 한 명. 이 반 학생이 아니면(다른 반 · 선생님 · 방문객 · 탈퇴) null.
- * connection 을 넘기면 그 트랜잭션에서 회원 행을 잠가요. (확인 처리가 겹치지 않게)
+ * connection 을 넘기면 그 트랜잭션에서 읽어요. (잠금은 lockUser 로 먼저 잡아요)
  */
 export async function findMember(
   classId: number,
@@ -93,8 +109,7 @@ export async function findMember(
   const [rows] = await executor.execute<MemberRow[]>(
     `${MEMBER_SELECT}
        AND u.id = ?
-     LIMIT 1
-     ${connection ? 'FOR UPDATE' : ''}`,
+     LIMIT 1`,
     [classId, userId],
   );
   return rows.length > 0 ? toRecord(rows[0]) : null;
