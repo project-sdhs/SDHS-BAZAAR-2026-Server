@@ -206,7 +206,7 @@ describe('GET /booths/{id}', () => {
 
   it('숫자가 아닌 id 를 받는 라우터가 뒤에 없으면 공통 404 NOT_FOUND', async () => {
     const res = await request(app)
-      .get('/booths/map')
+      .get('/booths/unknown-path')
       .set('Authorization', `Bearer ${await signToken()}`);
 
     expect(res.status).toBe(404);

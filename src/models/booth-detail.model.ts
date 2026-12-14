@@ -59,7 +59,7 @@ export interface BoothStaff {
   className: string | null;
 }
 
-export interface BoothDetail {
+export interface BoothSummary {
   id: number;
   name: string;
   class: BoothClass | null;
@@ -72,6 +72,9 @@ export interface BoothDetail {
   minPrice: number | null;
   menuCount: number;
   imageUrl: string | null;
+}
+
+export interface BoothDetail extends BoothSummary {
   description: string;
   staff: BoothStaff[];
 }
