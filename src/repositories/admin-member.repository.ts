@@ -13,7 +13,7 @@ import type { SchoolMemberSource } from '../models/school-member.model.js';
  * LEFT JOIN 해요. (`sm.id IS NULL` = 명부에 연결되지 않은 회원)
  *
  * 범위(scope)가 있는 화면(반장)을 위해 `classIds` 로 반을 좁힐 수 있어요.
- * 지금은 관리자 · 선생님만 이 API 를 볼 수 있어서 `classIds: null`(전체)로 불러요.
+ * 반장은 자기 반 회원만 보고, 관리자 · 선생님은 `classIds: null`(전체)로 불러요.
  */
 
 /* ─────────────────────────── 반 목록 ─────────────────────────── */
@@ -197,6 +197,8 @@ export interface AdminMemberFilter {
   /** 반 범위. null 이면 전체 (관리자 · 선생님) */
   classIds: readonly number[] | null;
   classId?: number | undefined;
+  /** 학년(1~3). 반 정보가 없는 회원(방문객)은 학년 필터에서 빠져요. */
+  grade?: number | undefined;
   q?: string | undefined;
   status?: 'verified' | 'pending_verification' | 'unlinked' | undefined;
   accountType?: 'student' | 'teacher' | 'visitor' | undefined;
@@ -241,6 +243,11 @@ function memberWhere(filter: AdminMemberFilter): {
   if (filter.classId !== undefined) {
     conditions.push('sm.class_id = ?');
     params.push(filter.classId);
+  }
+
+  if (filter.grade !== undefined) {
+    conditions.push('c.grade = ?');
+    params.push(filter.grade);
   }
 
   if (filter.accountType === 'visitor') {
@@ -522,60 +529,55 @@ export async function findTeacherClasses(
 
 /* ─────────────────────────── 학생 일괄 확인 ─────────────────────────── */
 
-interface VerifyTargetRow extends RowDataPacket {
+interface VerifyCandidateRow extends RowDataPacket {
   id: number;
   verified_at: Date | null;
+  member_id: number | null;
+  class_id: number | null;
 }
 
-export interface VerifyTarget {
+export interface VerifyCandidate {
   userId: number;
   verifiedAt: string | null;
+  /** 명부 id. null 이면 명부 미연결(방문객 · 탈퇴한 명부) */
+  memberId: number | null;
+  /** 명부의 반 id. 선생님처럼 반이 없는 명부면 null */
+  classId: number | null;
 }
 
 /**
- * 확인할 회원을 잠그고(`FOR UPDATE`) 지금 확인 상태를 읽어요.
+ * 일괄 확인 요청에 들어온 회원을 잠그고(`FOR UPDATE`) 지금 상태를 읽어요.
  *
- * - 명부에 연결된 회원만 대상이에요. (방문객은 확인할 명부가 없어요)
- * - 없는 · 탈퇴한 회원과 담당 범위 밖 반의 회원은 빼요. (API 문서에 404 가 없어서 조용히 건너뛰어요)
+ * 여기서는 아무것도 걸러내지 않아요. 명부 미연결 · 범위 밖 · 없는 회원이 섞였는지는
+ * 호출한 쪽(SRV-36 서비스)이 전체를 보고 판단해요. (하나라도 잘못되면 전부 취소)
+ * 탈퇴한 회원은 결과에 없어요.
  */
-export async function findVerifyTargets(
+export async function findVerifyCandidates(
   connection: PoolConnection,
   userIds: readonly number[],
-  classIds: readonly number[] | null,
-): Promise<VerifyTarget[]> {
+): Promise<VerifyCandidate[]> {
   if (userIds.length === 0) {
     return [];
   }
-  if (classIds !== null && classIds.length === 0) {
-    return [];
-  }
 
-  const conditions = [
-    `u.id IN (${userIds.map(() => '?').join(', ')})`,
-    'u.deleted_at IS NULL',
-    'sm.id IS NOT NULL',
-  ];
-  const params: number[] = [...userIds];
-  if (classIds !== null) {
-    conditions.push(`sm.class_id IN (${classIds.map(() => '?').join(', ')})`);
-    params.push(...classIds);
-  }
-
-  const [rows] = await connection.execute<VerifyTargetRow[]>(
-    `SELECT u.id, u.verified_at
+  const [rows] = await connection.execute<VerifyCandidateRow[]>(
+    `SELECT u.id, u.verified_at, sm.id AS member_id, sm.class_id
        FROM users u
-       JOIN school_members sm
+       LEFT JOIN school_members sm
          ON sm.id = u.school_member_id
         AND sm.deleted_at IS NULL
-      WHERE ${conditions.join(' AND ')}
+      WHERE u.id IN (${userIds.map(() => '?').join(', ')})
+        AND u.deleted_at IS NULL
       ORDER BY u.id
       FOR UPDATE`,
-    params,
+    [...userIds],
   );
 
   return rows.map((row) => ({
     userId: row.id,
     verifiedAt: row.verified_at?.toISOString() ?? null,
+    memberId: row.member_id,
+    classId: row.class_id,
   }));
 }
 

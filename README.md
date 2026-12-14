@@ -207,7 +207,7 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ### 회원 · 학교 명부 (SRV-36)
 
-백오피스 세션(`sid` 쿠키)이 필요하고 **관리자 · 선생님만** 볼 수 있어요. 쿠키가 없거나 세션이 만료 · 막힌 계정이면 `401 UNAUTHORIZED`, 반장 계정은 `403 NOT_ADMIN` 이에요. `POST` 는 Origin · `X-CSRF-Token` 까지 확인해요. (SRV-06)
+백오피스 세션(`sid` 쿠키)이 필요해요. 쿠키가 없거나 세션이 만료 · 막힌 계정이면 `401 UNAUTHORIZED`, `POST` 는 Origin · `X-CSRF-Token` 까지 확인해요. (SRV-06) `GET /admin/classes` 는 **관리자 · 선생님만** 볼 수 있고 (반장은 `403 NOT_ADMIN`), 회원 목록 · CSV · 일괄 확인은 **반장도 자기 반에 한해** 할 수 있어요. 다른 반을 콕 집어 물으면 `403 FORBIDDEN` 이에요.
 
 - `GET /admin/classes` — `{ "items": [{ "id": 8, "grade": 2, "classNo": 3, "name": "2학년 3반", "assignedCount": 28, "booth": { "id": 23, "name": "2-3 타코야끼" }, "leader": { "userId": 1042, "name": "이재원" } }] }`
   - 학년 · 반 순서예요. `?grade=2` 로 학년을 거를 수 있어요. (1~3 밖이면 `400` · `fields.grade`)
@@ -215,15 +215,16 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - `booth` 는 그 반의 부스이고, 한 반에 부스가 여럿이면 id 가 가장 작은 부스를 보여 줘요. 없으면 `null` 이에요.
   - `leader` 는 반장과 **그 반장의 앱 회원**. 반장 표시는 있는데 앱에 가입하지 않았으면 회원 id 가 없어서 `null` 이에요. (반장 지정은 SRV-38)
 - `GET /admin/members` — `{ page, size, total, stats, items }`
-  - 쿼리: `page`(기본 1) · `size`(1~100, 기본 20) · `classId` · `q`(이름 · 이메일 · 학번, 50자까지) · `status`(`verified` · `pending_verification` · `unlinked`) · `accountType`(`student` · `teacher` · `visitor`). 틀리면 `400 VALIDATION_FAILED` (`fields.page` 등)
+  - 쿼리: `page`(기본 1) · `size`(1~100, 기본 20) · `classId` · `grade`(1~3) · `q`(이름 · 이메일 · 학번, 50자까지) · `status`(`verified` · `pending_verification` · `unlinked`) · `accountType`(`student` · `teacher` · `visitor`). 틀리면 `400 VALIDATION_FAILED` (`fields.page` 등)
   - 회원 한 줄: `{ userId, name, email, provider, accountType, schoolAccount, studentNo, class, role, teacherClasses, assignmentSource, status, creditBalance, joinedAt }` — `role` 은 로그인 응답과 같은 규칙(선생님 > 반장 > 캐셔 > 학생, SRV-08)이고, `status` 는 확인됨 · 확인 전 · 명부에 없음(`unlinked`)이에요.
-  - `stats`: `students`(명부의 학생) · `appJoined`(그중 앱에 가입한 수) · `unlinked`(명부에 없는 앱 회원) · `pendingVerification`(명부에 연결됐지만 확인 전) · `teachers`(선생님) · `schoolNoGroup`(Google 그룹이 연결되지 않은 명부 인원)이에요.
+  - `stats`: `students`(명부의 학생) · `appJoined`(그중 앱에 가입한 수) · `unlinked`(명부에 없는 앱 회원) · `pendingVerification`(명부에 연결됐지만 확인 전) · `teachers`(선생님) · `schoolNoGroup`(Google 그룹이 연결되지 않은 명부 인원)이에요. `stats` 는 검색 · 학년 · 반 필터와 무관하게 담당 범위 전체를 세요.
   - 순서는 학년 · 반 · 학번이고, 명부에 없는 회원(방문객)은 맨 뒤예요.
-- `POST /admin/members/verify` — 본문 `{ "userIds": [1051, 1052] }` (1~100개) → `{ "verified": 2, "alreadyVerified": 1 }`
+- `POST /admin/members/verify` — 본문 `{ "userIds": [1051, 1052] }` (1~200개) → `{ "verified": 2, "alreadyVerified": 1 }`
   - 확인 전 회원만 `users.verified_at` · `verified_by_admin_id` 를 채우고, 회원마다 관리 기록(`member.verify`)을 **같은 트랜잭션**에 남겨요. (SRV-14) 이미 확인된 회원은 처음 확인 시각 · 관리자를 그대로 둬요.
-  - 명부에 없는 회원(방문객) · 없는 · 탈퇴한 회원은 조용히 건너뛰고 세지 않아요. (API 문서에 `404` 가 없어요)
-- `GET /admin/members/export` — 목록과 같은 필터로 전체를 `text/csv` 로 내려줘요. 맨 앞에 BOM(`\uFEFF`)을 붙이고 줄바꿈은 CRLF 라서 엑셀에서 한글이 깨지지 않아요. 파일 이름은 오늘(한국 날짜) `members-2026-10-23.csv` 예요.
+  - 요청한 회원을 **모두** 검증한 뒤 확인해요. 담당 범위 밖 회원이 섞이면 `403 FORBIDDEN`, 명부에 연결되지 않은 회원(방문객) · 없는 · 탈퇴한 회원이 섞이면 `400 VALIDATION_FAILED` 로 **전부 취소**하고 확인 상태 · 관리 기록을 하나도 바꾸지 않아요.
+- `GET /admin/members/export` — 목록과 같은 필터(`classId` · `grade` · `q` · `status` · `accountType`)로 전체를 `text/csv` 로 내려줘요. 맨 앞에 BOM(`\uFEFF`)을 붙이고 줄바꿈은 CRLF 라서 엑셀에서 한글이 깨지지 않아요. 파일 이름은 오늘(한국 날짜) `members-2026-10-23.csv` 예요.
   - 열: `회원 ID, 이름, 이메일, 계정 종류, 학번, 반, 역할, 배정 출처, 상태, 크레딧, 가입일` (코드 값은 API 응답과 같은 영문 그대로)
+  - 이름 · 이메일 같은 외부 문자열이 `=` · `+` · `-` · `@` · 탭 · 줄바꿈으로 시작하면 앞에 `'` 를 붙여 스프레드시트가 수식으로 실행하지 않게 해요. (CSV 인젝션)
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 

@@ -450,6 +450,46 @@ describe('GET /admin/members (DB)', () => {
     expect(second.items).toHaveLength(1);
     expect(second.items[0].userId).not.toBe(first.items[0].userId);
   });
+
+  it('학년(grade)으로 거르고 total · CSV 에도 같은 조건을 쓴다 (stats 는 그대로)', async () => {
+    const grade3 = await listMembers(allScope, {
+      page: 1,
+      size: 50,
+      classId: classA,
+      grade: 3,
+      q: undefined,
+      status: undefined,
+      accountType: undefined,
+    });
+    expect(grade3.total).toBe(2);
+    expect(grade3.items.map((item) => item.userId)).toEqual([uLeader, u1]);
+
+    const grade1 = await listMembers(allScope, {
+      page: 1,
+      size: 50,
+      classId: classA,
+      grade: 1,
+      q: undefined,
+      status: undefined,
+      accountType: undefined,
+    });
+    expect(grade1.total).toBe(0);
+    expect(grade1.items).toEqual([]);
+    // stats 는 검색 · 학년 · 반 필터와 무관한 담당 범위 전체예요.
+    expect(grade1.stats).toEqual(grade3.stats);
+    expect(grade3.stats).toEqual(await adminMemberRepository.findMemberStats({ classIds: null }));
+
+    const csv = await exportMembersCsv(allScope, {
+      classId: classA,
+      grade: 1,
+      q: undefined,
+      status: undefined,
+      accountType: undefined,
+    });
+    expect(csv.replace('\uFEFF', '')).toBe(
+      '회원 ID,이름,이메일,계정 종류,학번,반,역할,배정 출처,상태,크레딧,가입일\r\n',
+    );
+  });
 });
 
 describe('회원 통계 (DB)', () => {
@@ -483,15 +523,67 @@ describe('회원 통계 (DB)', () => {
 });
 
 describe('POST /admin/members/verify (DB)', () => {
+  it('담당 범위 밖 회원이 섞이면 403 이고 아무것도 바꾸지 않는다', async () => {
+    await expect(
+      verifyMembers({
+        scope: { ...allScope, all: false, classIds: [classB] },
+        account: adminAccount,
+        userIds: [u1, u2],
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    const [userRows] = await getPool().execute<(RowDataPacket & { verified_at: Date | null })[]>(
+      'SELECT verified_at FROM users WHERE id IN (?, ?)',
+      [u1, u2],
+    );
+    expect(userRows.map((row) => row.verified_at)).toEqual([null, null]);
+
+    const [auditRows] = await getPool().execute<(RowDataPacket & { id: number })[]>(
+      `SELECT id FROM audit_logs WHERE target_type = 'users' AND target_id IN (?, ?)`,
+      [u1, u2],
+    );
+    expect(auditRows).toHaveLength(0);
+  });
+
+  it('명부 미연결 · 없는 회원이 섞이면 400 이고 아무것도 바꾸지 않는다', async () => {
+    await expect(
+      verifyMembers({
+        scope: allScope,
+        account: adminAccount,
+        userIds: [u2, uVisitor],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+
+    await expect(
+      verifyMembers({
+        scope: allScope,
+        account: adminAccount,
+        userIds: [u2, 999_999_999],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+
+    const [userRows] = await getPool().execute<(RowDataPacket & { verified_at: Date | null })[]>(
+      'SELECT verified_at FROM users WHERE id IN (?, ?)',
+      [u2, uVisitor],
+    );
+    expect(userRows.map((row) => row.verified_at)).toEqual([null, null]);
+
+    const [auditRows] = await getPool().execute<(RowDataPacket & { id: number })[]>(
+      `SELECT id FROM audit_logs WHERE target_type = 'users' AND target_id IN (?, ?)`,
+      [u2, uVisitor],
+    );
+    expect(auditRows).toHaveLength(0);
+  });
+
   it('확인 전 회원만 확인하고 관리 기록을 남긴다', async () => {
     const result = await verifyMembers({
       scope: allScope,
       account: adminAccount,
-      userIds: [u1, uLeader, uVisitor, 999_999_999],
+      userIds: [u1, uLeader],
       requestId: 'req-pr36-verify',
     });
 
-    // u1 만 확인 전, uLeader 는 이미 확인됨, 방문객 · 없는 회원은 대상이 아니에요.
+    // u1 만 확인 전이고 uLeader 는 이미 확인됐어요.
     expect(result).toEqual({ verified: 1, alreadyVerified: 1 });
 
     const [userRows] = await getPool().execute<
@@ -506,13 +598,6 @@ describe('POST /admin/members/verify (DB)', () => {
       [uLeader],
     );
     expect(leaderRows[0].verified_at.toISOString()).toBe('2026-10-20T01:30:00.000Z');
-
-    // 방문객은 확인 대상이 아니에요.
-    const [visitorRows] = await getPool().execute<(RowDataPacket & { verified_at: Date | null })[]>(
-      'SELECT verified_at FROM users WHERE id = ?',
-      [uVisitor],
-    );
-    expect(visitorRows[0].verified_at).toBeNull();
 
     const [auditRows] = await getPool().execute<
       (RowDataPacket & { action: string; target_id: number; request_id: string | null })[]
@@ -530,14 +615,21 @@ describe('POST /admin/members/verify (DB)', () => {
     });
   });
 
-  it('담당 범위 밖 회원은 확인하지 않는다', async () => {
+  it('반장은 자기 반 학생만 확인한다', async () => {
     const result = await verifyMembers({
-      scope: { ...allScope, all: false, classIds: [classB] },
-      account: adminAccount,
-      userIds: [uLeader],
+      scope: {
+        role: 'class_leader',
+        all: false,
+        boothIds: [boothA],
+        classIds: [classB],
+        canReviewPayments: false,
+        canReviewCharges: false,
+      },
+      account: { ...adminAccount, role: 'class_leader' },
+      userIds: [u2],
     });
 
-    expect(result).toEqual({ verified: 0, alreadyVerified: 0 });
+    expect(result).toEqual({ verified: 1, alreadyVerified: 0 });
   });
 });
 

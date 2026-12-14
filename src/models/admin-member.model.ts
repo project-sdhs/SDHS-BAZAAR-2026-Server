@@ -13,8 +13,8 @@ import type { AuthProvider } from './user.model.js';
  * - POST /admin/members/verify : 학생 일괄 확인
  * - GET  /admin/members/export : 회원 목록 CSV
  *
- * 세션(`sid` 쿠키)과 CSRF 토큰은 공통 미들웨어(SRV-06)가 확인하고,
- * 이 화면은 관리자 · 선생님만 볼 수 있어요. (반장은 403 NOT_ADMIN)
+ * 세션(`sid` 쿠키)과 CSRF 토큰은 공통 미들웨어(SRV-06)가 확인해요.
+ * 반 목록은 관리자 · 선생님만, 회원 목록 · CSV · 일괄 확인은 반장도 자기 반에 한해 볼 수 있어요.
  */
 
 /* ─────────────────────────── 반 목록 ─────────────────────────── */
@@ -52,14 +52,16 @@ export interface AdminClassList {
   items: AdminClassItem[];
 }
 
+/** `?grade=` (학년 1~3) — 반 목록 · 회원 목록 · CSV 가 같이 써요. */
+const gradeQuery = z.coerce
+  .number({ error: 'grade 는 1~3 사이의 정수로 보내 주세요.' })
+  .int('grade 는 1~3 사이의 정수로 보내 주세요.')
+  .min(1, 'grade 는 1~3 사이의 정수로 보내 주세요.')
+  .max(3, 'grade 는 1~3 사이의 정수로 보내 주세요.');
+
 /** GET /admin/classes 쿼리 — 학년으로 거를 수 있어요. (선택) */
 export const classesQuery = z.object({
-  grade: z.coerce
-    .number({ error: 'grade 는 1~3 사이의 정수로 보내 주세요.' })
-    .int('grade 는 1~3 사이의 정수로 보내 주세요.')
-    .min(1, 'grade 는 1~3 사이의 정수로 보내 주세요.')
-    .max(3, 'grade 는 1~3 사이의 정수로 보내 주세요.')
-    .optional(),
+  grade: gradeQuery.optional(),
 });
 
 export type ClassesQuery = z.infer<typeof classesQuery>;
@@ -136,6 +138,7 @@ export const MEMBERS_MAX_SIZE = 100;
  *
  * - `page` · `size`: 페이지 (기본 1 페이지 · 20명, size 는 1~100)
  * - `classId`: 반으로 거르기
+ * - `grade`: 학년(1~3)으로 거르기
  * - `q`: 이름 · 이메일 · 학번 검색 (50자까지)
  * - `status`: `verified`(확인됨) · `pending_verification`(확인 전) · `unlinked`(명부에 없음)
  * - `accountType`: `student` · `teacher` · `visitor`
@@ -157,6 +160,7 @@ export const membersQuery = z.object({
     .int('classId 는 1 이상의 정수로 보내 주세요.')
     .min(1, 'classId 는 1 이상의 정수로 보내 주세요.')
     .optional(),
+  grade: gradeQuery.optional(),
   q: z.string().trim().max(50, 'q 는 50자까지 보낼 수 있어요.').optional(),
   status: z
     .enum(MEMBER_STATUSES, {
@@ -179,13 +183,14 @@ export type MembersExportQuery = z.infer<typeof membersExportQuery>;
 
 /* ─────────────────────────── 학생 일괄 확인 ─────────────────────────── */
 
-/** 한 번에 확인할 수 있는 최대 인원 */
-export const VERIFY_MEMBERS_MAX = 100;
+/** 한 번에 확인할 수 있는 최대 인원 (API 문서 MemberVerifyRequest.maxItems) */
+export const VERIFY_MEMBERS_MAX = 200;
 
 /**
  * POST /admin/members/verify 본문
  *
- * `{ "userIds": [1051, 1052] }` — 앱 회원 id 목록 (1~100개)
+ * `{ "userIds": [1051, 1052] }` — 앱 회원 id 목록 (1~200개)
+ * 하나라도 확인할 수 없는 대상(명부 미연결 · 범위 밖)이 섞이면 아무것도 바꾸지 않아요.
  * 이미 확인된 회원은 다시 바꾸지 않고 `alreadyVerified` 로 세요.
  */
 export const verifyMembersBody = z.object(

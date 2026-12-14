@@ -19,9 +19,10 @@ import * as adminMemberRepository from '../repositories/admin-member.repository.
 import type {
   AdminMemberFilter,
   AdminMemberRecord,
+  VerifyCandidate,
 } from '../repositories/admin-member.repository.js';
 import * as auditLogRepository from '../repositories/audit-log.repository.js';
-import { ForbiddenError } from '../utils/http-error.js';
+import { BadRequestError, ForbiddenError } from '../utils/http-error.js';
 
 /**
  * SRV-36: 회원 · 학교 명부 (백오피스)
@@ -32,7 +33,8 @@ import { ForbiddenError } from '../utils/http-error.js';
  * - GET  /admin/members/export : 같은 조건의 CSV
  *
  * 담당 범위(SRV-09)는 요청마다 다시 계산한 `AdminScope` 를 그대로 써요.
- * 관리자 · 선생님은 전체(`all`), 반장은 자기 반만 볼 수 있어요. (지금은 라우터가 관리자 · 선생님만 허용)
+ * 관리자 · 선생님은 전체(`all`), 반장은 자기 반만 볼 수 있어요.
+ * (반 목록은 관리자 · 선생님만, 회원 목록 · CSV · 일괄 확인은 반장도 자기 반에 한해 가능)
  */
 
 /** classes 테이블에는 이름 칸이 없어서 "2학년 3반" 처럼 만들어요. (로그인 응답과 같은 규칙) */
@@ -187,6 +189,7 @@ export async function listMembers(
   const filter: AdminMemberFilter = {
     classIds: scopeClassIds(scope),
     classId: query.classId,
+    grade: query.grade,
     q: query.q,
     status: query.status,
     accountType: query.accountType,
@@ -231,6 +234,7 @@ export async function exportMembersCsv(
   const records = await adminMemberRepository.findMembersForExport({
     classIds: scopeClassIds(scope),
     classId: query.classId,
+    grade: query.grade,
     q: query.q,
     status: query.status,
     accountType: query.accountType,
@@ -248,6 +252,9 @@ export async function exportMembersCsv(
   return buildMembersCsv(items);
 }
 
+/** 수식으로 해석되는 시작 문자 (`=`, `+`, `-`, `@` 는 앞 공백 뒤에도, 탭 · CR · LF 는 바로 앞에) */
+const FORMULA_LEADING = /^\s*[=+\-@]|^[\t\r\n]/;
+
 /**
  * CSV 한 칸을 감싸요. 쉼표 · 따옴표 · 줄바꿈이 있으면 큰따옴표로 감싸고, 안의 `"` 는 `""` 로 바꿔요.
  * (엑셀에서 이름에 쉼표가 있어도 한 칸으로 보여요)
@@ -256,7 +263,12 @@ function csvCell(value: string | number | null): string {
   if (value === null) {
     return '';
   }
-  const text = String(value);
+  let text = String(value);
+  // 이름 · 이메일처럼 외부에서 들어온 문자열이 수식 시작 문자로 시작하면
+  // 스프레드시트가 수식으로 실행해요(CSV 인젝션 · OWASP). 앞에 `'` 를 붙여 글자로 만들어요.
+  if (FORMULA_LEADING.test(text)) {
+    text = `'${text}`;
+  }
   if (/[",\r\n]/.test(text)) {
     return `"${text.replaceAll('"', '""')}"`;
   }
@@ -305,15 +317,67 @@ export interface VerifyMembersOptions {
 }
 
 /**
+ * 확인할 수 없는 대상을 사람이 읽을 수 있게 줄여 써요. (많으면 앞 10개 + 나머지 수)
+ */
+function idsText(ids: readonly number[]): string {
+  const shown = ids.slice(0, 10).join(', ');
+  return ids.length > 10 ? `${shown} 외 ${ids.length - 10}명` : shown;
+}
+
+/**
+ * 요청한 회원이 **전부** 확인할 수 있는 대상인지 보고, 아니면 아무것도 바꾸지 않고 에러를 던져요.
+ *
+ * - 담당 범위 밖 회원이 섞여 있으면 403 FORBIDDEN
+ * - 명부에 연결되지 않은 회원(방문객) · 없는 · 탈퇴한 회원이 섞여 있으면 400 VALIDATION_FAILED
+ *
+ * (API 문서 POST /admin/members/verify: 부적격 대상이 섞이면 전체를 취소해요. 404 는 없어요)
+ */
+function assertVerifiable(
+  candidates: readonly VerifyCandidate[],
+  requestedIds: readonly number[],
+  classIds: readonly number[] | null,
+): void {
+  const foundIds = new Set(candidates.map((candidate) => candidate.userId));
+  const missingIds = requestedIds.filter((id) => !foundIds.has(id));
+  const unlinkedIds = candidates
+    .filter((candidate) => candidate.memberId === null)
+    .map((candidate) => candidate.userId);
+  const outOfScopeIds =
+    classIds === null
+      ? []
+      : candidates
+          .filter(
+            (candidate) =>
+              candidate.memberId !== null &&
+              (candidate.classId === null || !classIds.includes(candidate.classId)),
+          )
+          .map((candidate) => candidate.userId);
+
+  if (outOfScopeIds.length > 0) {
+    throw new ForbiddenError({
+      message: `담당 범위 밖 회원이 섞여 있어 확인하지 않았어요: ${idsText(outOfScopeIds)}`,
+    });
+  }
+
+  const invalidIds = [...new Set([...missingIds, ...unlinkedIds])].sort((a, b) => a - b);
+  if (invalidIds.length > 0) {
+    throw new BadRequestError({
+      message: `명부에 연결되지 않았거나 없는 회원이 섞여 있어 확인하지 않았어요: ${idsText(invalidIds)}`,
+      fields: { userIds: '명부에 연결된 회원만 확인할 수 있어요.' },
+    });
+  }
+}
+
+/**
  * POST /admin/members/verify — 학생 일괄 확인
  *
  * 한 트랜잭션에서
- * 1. 확인할 회원 행을 잠그고 (`FOR UPDATE` — 같은 회원을 두 관리자가 동시에 확인해도 한 번만)
- * 2. 아직 확인 전인 회원만 `verified_at` · `verified_by_admin_id` 를 채우고
- * 3. 회원마다 관리 기록(`member.verify`)을 같은 트랜잭션에 남겨요. (SRV-14)
+ * 1. 요청한 회원 행을 모두 잠그고 (`FOR UPDATE` — 같은 회원을 두 관리자가 동시에 확인해도 한 번만)
+ * 2. **전체**가 확인할 수 있는 대상인지 본 뒤 (하나라도 아니면 403 · 400 으로 전체 취소)
+ * 3. 아직 확인 전인 회원만 `verified_at` · `verified_by_admin_id` 를 채우고
+ * 4. 회원마다 관리 기록(`member.verify`)을 같은 트랜잭션에 남겨요. (SRV-14)
  *
- * 명부에 없는 회원(방문객) · 없는 · 탈퇴한 회원 · 담당 범위 밖 회원은 조용히 건너뛰어요.
- * (API 문서에 404 가 없고, 한 번에 여러 명을 보내다 일부만 틀렸다고 전체를 막지 않으려고요)
+ * 이미 확인된 회원은 처음 확인 시각 · 관리자를 그대로 두고 `alreadyVerified` 로 세요.
  */
 export async function verifyMembers({
   scope,
@@ -324,16 +388,15 @@ export async function verifyMembers({
   const uniqueIds = [...new Set(userIds)];
 
   return withTransaction(async (connection) => {
-    const targets = await adminMemberRepository.findVerifyTargets(
-      connection,
-      uniqueIds,
-      scopeClassIds(scope),
-    );
+    const candidates = await adminMemberRepository.findVerifyCandidates(connection, uniqueIds);
 
-    const alreadyVerified = targets.filter((target) => target.verifiedAt !== null);
-    const pendingIds = targets
-      .filter((target) => target.verifiedAt === null)
-      .map((target) => target.userId);
+    // 부적격 대상이 하나라도 섞여 있으면 여기서 던져요. 확인 상태 · 관리 기록 모두 그대로예요.
+    assertVerifiable(candidates, uniqueIds, scopeClassIds(scope));
+
+    const alreadyVerified = candidates.filter((candidate) => candidate.verifiedAt !== null);
+    const pendingIds = candidates
+      .filter((candidate) => candidate.verifiedAt === null)
+      .map((candidate) => candidate.userId);
 
     await adminMemberRepository.markVerified(connection, pendingIds, account.id);
 
