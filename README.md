@@ -83,6 +83,9 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `GET /transactions`        | `?type=charge\|purchase&limit=30&cursor=…` → `200` `{ "items": [거래, …], "summary", "nextCursor" }` · `400`                                                 |
 | `POST /credits/charge`     | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중(pending)인 내 요청이 있으면 `200` 그 요청 · 같은 키에 다른 금액이면 `422` |
 | `GET /credits/charge/{id}` | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                                                         |
+| `POST /boards/connect`     | 본문 `{ "boothCode": "483920" }` → `200` `{ "token": "…", "boothId": 23 }` · 없는 부스 코드면 `404` · 시도가 너무 많으면 `429` `RATE_LIMITED`                |
+| `GET /boards/me`           | `Authorization: Board <token>` → `200` `{ "booth", "menus", "qr", "popularMenus" }` · 기기 토큰이 없거나 폐기됐으면 `401`                                    |
+| `GET /boards/me/stream`    | `200` `text/event-stream` · `board:{부스 id}` 채널 · 기기 토큰 필요                                                                                          |
 | 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
 | 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
 
@@ -149,6 +152,19 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - 기기 연결(`POST /boards/connect`)은 부스 코드로 부스를 찾은 뒤 `connectBoardDevice(boothId)`(`services/board-device.service.ts`)를 불러요. 한 트랜잭션에서 부스 행을 잠그고 → 그 부스의 살아 있는 기기를 폐기하고 → 새 기기를 넣은 뒤 토큰 원문을 한 번만 돌려줘요. 동시에 두 기기가 연결돼도 살아 있는 기기는 하나예요.
 - 폐기된 기기의 예전 토큰은 다음 요청부터 `401 BOARD_REPLACED` 를 받아요.
 - 이미 열려 있던 요청(`/boards/me/stream`)은 폐기되는 순간 서버가 응답을 끝내요. 스트림 쪽은 응답의 `close` 이벤트에서 구독 · 타이머를 정리하면 돼요.
+
+### 메뉴판 — 기기 연결 · 메뉴판 정보 · 실시간 스트림 (SRV-32)
+
+키오스크(메뉴판) 화면이 쓰는 API 세 개예요. 로그인 없이 부스 코드로 연결하고, 그 뒤로는 기기 토큰을 써요.
+
+- `POST /boards/connect` — 본문 `{ "boothCode": "483920" }`(숫자 6자리, `booths.booth_code`)로 기기를 연결해요. 응답은 `{ "token": "…", "boothId": 23 }` 이고 `token` 은 base64url 43자예요. **토큰 원문은 이 응답에서만** 볼 수 있어요. (DB 에는 SHA-256 해시만 남아요) 같은 부스에 새 기기가 연결되면 이전 기기는 폐기돼요. 없거나 지운 부스 코드는 `404 NOT_FOUND`, 본문이 틀리면 `400 VALIDATION_FAILED`(`fields.boothCode`) 예요.
+  - 메뉴판은 부스를 열기 전에 먼저 설치하므로 **숨김(`hidden`) 부스도 연결 · 조회할 수 있어요.** (앱에 보이는 목록 · 상세는 숨김 부스를 빼요. SRV-23)
+  - 요청 횟수 제한(SRV-12 `rateLimitPolicies.menu`)은 **IP + 검증을 통과한 부스 코드** 기준으로 10분에 5번이에요. 그래서 부스 코드를 먼저 확인(`resolveBoardBooth`)한 뒤 제한을 붙여요. 없는 코드는 횟수에 세지 않아요.
+  - 메뉴판은 앱 공개 여부와 상관없이 켜 두는 기기라서 `APP_NOT_OPEN`(503) 검사를 하지 않아요.
+- `GET /boards/me` — 이 기기에 연결된 부스의 메뉴판 정보예요. `booth` 는 부스 목록(SRV-21)의 부스 모양과 같고, `menus` 는 부스 메뉴(SRV-23)와 같은 모양으로 **판매 중지 메뉴도 함께** 보내요. `qr` 은 지금 쓰는 주문 QR `{ code, value }` 이고 발급된 QR 이 없으면 `null` 이에요. `popularMenus` 는 오늘(Asia/Seoul) 완료 결제에서 가장 많이 팔린 메뉴 상위 3개 `{ id, name, price, imageUrl, soldCount }` 예요.
+  - `qr.value` 는 지금 QR 코드 값 그대로예요. 앱은 이 값으로 `GET /pay/qr/{code}` 를 불러요. (QR 인쇄용 주소 모양은 `POST /admin/booths/{id}/qr` 응답의 `boardQrValue` 를 따르고, 그 티켓(SRV-34)에서 정해요)
+  - 연결한 부스가 그사이 지워졌으면 `404 NOT_FOUND` 예요.
+- `GET /boards/me/stream` — 메뉴판 실시간 스트림(SRV-17)이에요. 채널은 `board:{부스 id}` 이고 이벤트는 `menu.updated` · `booth.status` · `qr.reissued` 예요. 기기가 폐기되면 서버가 응답을 끝내요.
 
 ### 앱 인증 (SRV-18)
 

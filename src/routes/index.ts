@@ -2,6 +2,7 @@ import { Router } from 'express';
 
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
+import { boardRouter } from './board.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
 import { boothMapRouter } from './booth-map.routes.js';
 import { boothPopularRouter } from './booth-popular.routes.js';
@@ -20,6 +21,9 @@ router.use('/auth', authRouter);
 router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 router.use('/users', usersRouter);
+
+// 메뉴판(키오스크) 기기 연결 · 정보 · 실시간 스트림 (SRV-32)
+router.use('/boards', boardRouter);
 
 // 부스 목록 · 추천 (SRV-21)
 router.use('/booths', boothRouter);
