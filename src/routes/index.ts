@@ -8,6 +8,7 @@ import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
 import { boothMapRouter } from './booth-map.routes.js';
+import { boothOpsRouter } from './booth-ops.routes.js';
 import { boothPopularRouter } from './booth-popular.routes.js';
 import { boothRouter } from './booth.routes.js';
 import { chargeRouter } from './charge.routes.js';
@@ -45,6 +46,9 @@ router.use('/booths', boothPopularRouter);
 // `/map` · `/locations` 는 고정 경로예요. 상세(SRV-23)의 `/:id` 는 `requireAppAuth` 를 먼저
 // 타서, 상세를 먼저 붙이면 토큰 없는 `/booths/map` 이 401 로 끝나 버려요. 그래서 먼저 붙여요.
 router.use('/booths', boothMapRouter);
+
+// 부스 운영 · 메뉴 관리 · 결제 내역 (SRV-30)
+router.use('/booths', boothOpsRouter);
 
 // 부스 상세 · 메뉴 (SRV-23)
 // `:id` 가 숫자가 아니면 상세 라우터가 `next('route')` 로 넘기므로, `/booths/map` 같은
