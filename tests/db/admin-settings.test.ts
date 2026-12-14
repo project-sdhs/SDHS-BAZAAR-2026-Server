@@ -295,8 +295,11 @@ describe('SRV-42 설정 (실제 DB · HTTP)', () => {
     expect(row?.deposit_account_id).toBe(newId);
   });
 
-  it('depositAccountId=null 이면 설정에서 계좌를 비운다', async () => {
-    const res = await write('patch', '/admin/settings', { depositAccountId: null });
+  it('depositAccountId=null 이면 (앱을 닫고) 설정에서 계좌를 비운다', async () => {
+    const res = await write('patch', '/admin/settings', {
+      appOpen: false,
+      depositAccountId: null,
+    });
 
     expect(res.status).toBe(200);
     expect(body<{ depositAccount: unknown }>(res).depositAccount).toBeNull();
@@ -431,6 +434,149 @@ describe('SRV-42 설정 (실제 DB · HTTP)', () => {
     expect((conflict.body as { fields: Record<string, string> }).fields).toMatchObject({
       'classGroups.0.groupEmail': expect.any(String) as string,
     });
+  });
+
+  it('입금자명 규칙은 학생용에 {studentNo}, 코드용에 {depositCode} 를 각각 요구한다', async () => {
+    // {name} 은 두 규칙 모두 선택이에요.
+    const studentOnly = await write('patch', '/admin/settings', {
+      depositorNameRule: '{studentNo}',
+    });
+    expect(studentOnly.status).toBe(200);
+    expect(body<{ depositorNameRule: string }>(studentOnly).depositorNameRule).toBe('{studentNo}');
+
+    const codeOnly = await write('patch', '/admin/settings', {
+      depositorNameRuleWithCode: '{depositCode}',
+    });
+    expect(codeOnly.status).toBe(200);
+    expect(body<{ depositorNameRuleWithCode: string }>(codeOnly).depositorNameRuleWithCode).toBe(
+      '{depositCode}',
+    );
+
+    const nameOnly = await write('patch', '/admin/settings', { depositorNameRule: '{name}' });
+    expect(nameOnly.status).toBe(400);
+    expect(
+      (nameOnly.body as { fields: Record<string, string> }).fields.depositorNameRule,
+    ).toBeTruthy();
+
+    // 코드용에 학생 식별자를 쓰면 400 이고 저장되지 않아요.
+    const codeWithStudentNo = await write('patch', '/admin/settings', {
+      depositorNameRuleWithCode: '{studentNo} {name}',
+    });
+    expect(codeWithStudentNo.status).toBe(400);
+    expect(
+      (codeWithStudentNo.body as { fields: Record<string, string> }).fields
+        .depositorNameRuleWithCode,
+    ).toBeTruthy();
+
+    const [row] = await settingsRow();
+    // 400 인 코드용 규칙은 저장되지 않아서 직전에 저장한 {depositCode} 그대로예요.
+    expect(row?.depositor_name_rule_with_code).toBe('{depositCode}');
+  });
+
+  it('PATCH 는 최종 설정으로 운영 시간 · 한도 · 공개 계좌 조건을 확인하고 실패하면 아무것도 바꾸지 않는다', async () => {
+    const [before] = await connection.execute<RowDataPacket[]>(
+      'SELECT COUNT(*) AS n FROM deposit_accounts WHERE deleted_at IS NULL',
+    );
+    const liveAccountCount = Number(before[0]?.n);
+
+    // 1) 지금 종료 15:00 인데 시작만 16:00 으로
+    const openTime = await write('patch', '/admin/settings', { defaultOpenTime: '16:00' });
+    expect(openTime.status).toBe(400);
+    expect(
+      (openTime.body as { fields: Record<string, string> }).fields.defaultOpenTime,
+    ).toBeTruthy();
+
+    // 2) 유한한 balanceLimit < 유한한 chargeMax
+    const limits = await write('patch', '/admin/settings', {
+      chargeMax: 50000,
+      balanceLimit: 10000,
+    });
+    expect(limits.status).toBe(400);
+    expect((limits.body as { fields: Record<string, string> }).fields.balanceLimit).toBeTruthy();
+
+    // 3) 앱을 공개한 상태에서 계좌만 비우기
+    const cleared = await write('patch', '/admin/settings', { depositAccountId: null });
+    expect(cleared.status).toBe(400);
+    expect((cleared.body as { fields: Record<string, string> }).fields.depositAccount).toBeTruthy();
+
+    // 설정 · 계좌 · 관리 기록이 그대로예요.
+    const [row] = await settingsRow();
+    expect(row).toMatchObject({
+      default_open_time: '10:00:00',
+      default_close_time: '15:00:00',
+      charge_max: null,
+      balance_limit: null,
+      deposit_account_id: accountId,
+    });
+    const [accounts] = await connection.execute<RowDataPacket[]>(
+      'SELECT COUNT(*) AS n FROM deposit_accounts WHERE deleted_at IS NULL',
+    );
+    expect(Number(accounts[0]?.n)).toBe(liveAccountCount);
+    const [logs] = await connection.execute<RowDataPacket[]>(
+      `SELECT id FROM audit_logs WHERE target_type = 'bazaar_settings' AND target_id = ?`,
+      [settingsId],
+    );
+    expect(logs).toHaveLength(0);
+
+    // 조건을 맞추면 저장돼요. (시작 16:00 · 종료 18:00 · balanceLimit ≥ chargeMax)
+    const ok = await write('patch', '/admin/settings', {
+      defaultOpenTime: '16:00',
+      defaultCloseTime: '18:00',
+      chargeMax: 10000,
+      balanceLimit: 10000,
+    });
+    expect(ok.status).toBe(200);
+    expect(ok.body).toMatchObject({ defaultOpenTime: '16:00', defaultCloseTime: '18:00' });
+  });
+
+  it('새 계좌가 아니라 살아 있는 같은 (은행, 계좌번호) 계좌가 있으면 새 행 없이 그 계좌를 고른다', async () => {
+    // 예전에 쓰던 A 계좌를 만들고, 지금은 B 계좌로 바꿔 둬요.
+    const [previous] = await connection.execute<ResultSetHeader>(
+      'INSERT INTO deposit_accounts (bank_name, account_no, holder_name) VALUES (?, ?, ?)',
+      ['신한은행', '110-222-333', '디지텍 학생회'],
+    );
+    const previousId = previous.insertId;
+    const [replacement] = await connection.execute<ResultSetHeader>(
+      'INSERT INTO deposit_accounts (bank_name, account_no, holder_name) VALUES (?, ?, ?)',
+      ['국민은행', '999-888-777', '디지텍 학생회'],
+    );
+    await connection.execute('UPDATE bazaar_settings SET deposit_account_id = ? WHERE id = ?', [
+      replacement.insertId,
+      settingsId,
+    ]);
+
+    // A 계좌 정보를 다시 보내면 A 를 새로 만들지 않고 그 계좌를 골라요.
+    const res = await write('patch', '/admin/settings', {
+      depositAccount: { bank: '신한은행', accountNo: '110-222-333', holder: '디지텍 학생회' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(body<{ depositAccount: { id: number } }>(res).depositAccount.id).toBe(previousId);
+
+    const [rows] = await connection.execute<RowDataPacket[]>(
+      `SELECT id FROM deposit_accounts
+       WHERE bank_name = ? AND account_no = ? AND deleted_at IS NULL`,
+      ['신한은행', '110-222-333'],
+    );
+    expect(rows).toHaveLength(1);
+
+    const [row] = await settingsRow();
+    expect(row?.deposit_account_id).toBe(previousId);
+  });
+
+  it('updatedBy.name 은 이름 없는 관리자 계정이면 이메일로 채운다', async () => {
+    await connection.execute('UPDATE admin_accounts SET name = NULL WHERE id = ?', [adminId]);
+
+    const res = await write('patch', '/admin/settings', { refundWindowHours: 6 });
+
+    expect(res.status).toBe(200);
+    expect(body<{ updatedBy: { adminId: number; name: string } }>(res).updatedBy).toEqual({
+      adminId,
+      name: ADMIN_EMAIL,
+    });
+
+    const get = await request(app).get('/admin/settings').set('Cookie', sessionCookie);
+    expect(body<{ updatedBy: { name: string } }>(get).updatedBy.name).toBe(ADMIN_EMAIL);
   });
 
   it('살아 있는 설정이 없으면 500 INTERNAL 이다', async () => {

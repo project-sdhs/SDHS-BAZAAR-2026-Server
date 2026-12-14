@@ -25,6 +25,7 @@ const settingsRepo = vi.hoisted(() => ({
   lockSettingsRow: vi.fn(),
   updateSettingsRow: vi.fn(),
   findDepositAccountById: vi.fn(),
+  findDepositAccountByBankAccountNo: vi.fn(),
   insertDepositAccount: vi.fn(),
   findGroupMappings: vi.fn(),
   lockGroupMappingEntries: vi.fn(),
@@ -189,6 +190,14 @@ describe('SRV-42 설정 · Google 그룹 연결', () => {
     });
     settingsRepo.findDepositAccountById.mockImplementation((id: number) =>
       Promise.resolve(depositAccounts.get(id) ?? null),
+    );
+    settingsRepo.findDepositAccountByBankAccountNo.mockImplementation(
+      (bank: string, accountNo: string) =>
+        Promise.resolve(
+          [...depositAccounts.values()].find(
+            (account) => account.bank === bank && account.accountNo === accountNo,
+          ) ?? null,
+        ),
     );
     settingsRepo.insertDepositAccount.mockImplementation(
       (account: { bank: string; accountNo: string; holder: string }) => {
@@ -370,16 +379,113 @@ describe('SRV-42 설정 · Google 그룹 연결', () => {
       expect(fieldOf(balanceLimit).balanceLimit).toBeTruthy();
     });
 
-    it('입금자명 규칙에 {name} 이 없거나 모르는 자리표시자를 쓰면 400', async () => {
-      const noName = await write('patch', '/admin/settings', { depositorNameRule: '{studentNo}' });
-      expect(noName.status).toBe(400);
-      expect(fieldOf(noName).depositorNameRule).toContain('{name}');
+    it('입금자명 규칙은 학생용 · 코드용 식별자를 각각 필수로 보고 {name} 은 선택으로 받는다', async () => {
+      // 학생용: {studentNo} 만 있어도 되고, {depositCode} 는 쓸 수 없어요.
+      const studentOnly = await write('patch', '/admin/settings', {
+        depositorNameRule: '{studentNo}',
+      });
+      expect(studentOnly.status).toBe(200);
+      expect(body<AdminSettings>(studentOnly).depositorNameRule).toBe('{studentNo}');
+
+      const noStudentNo = await write('patch', '/admin/settings', {
+        depositorNameRule: '{name}',
+      });
+      expect(noStudentNo.status).toBe(400);
+      expect(fieldOf(noStudentNo).depositorNameRule).toContain('{studentNo}');
+
+      const studentWithCode = await write('patch', '/admin/settings', {
+        depositorNameRule: '{depositCode} {name}',
+      });
+      expect(studentWithCode.status).toBe(400);
+      expect(fieldOf(studentWithCode).depositorNameRule).toBeTruthy();
+
+      // 코드용: {depositCode} 만 있어도 되고, {studentNo} 는 쓸 수 없어요.
+      const codeOnly = await write('patch', '/admin/settings', {
+        depositorNameRuleWithCode: '{depositCode}',
+      });
+      expect(codeOnly.status).toBe(200);
+      expect(body<AdminSettings>(codeOnly).depositorNameRuleWithCode).toBe('{depositCode}');
+
+      const codeWithoutCode = await write('patch', '/admin/settings', {
+        depositorNameRuleWithCode: '{studentNo} {name}',
+      });
+      expect(codeWithoutCode.status).toBe(400);
+      expect(fieldOf(codeWithoutCode).depositorNameRuleWithCode).toContain('{depositCode}');
 
       const unknownToken = await write('patch', '/admin/settings', {
         depositorNameRuleWithCode: '{classNo} {name}',
       });
       expect(unknownToken.status).toBe(400);
       expect(fieldOf(unknownToken).depositorNameRuleWithCode).toBeTruthy();
+    });
+
+    it('운영 시작 시간이 종료 시간보다 늦거나 같으면 400 (지금 값과 합쳐서)', async () => {
+      const laterOpen = await write('patch', '/admin/settings', { defaultOpenTime: '16:00' });
+      expect(laterOpen.status).toBe(400);
+      expect(fieldOf(laterOpen).defaultOpenTime).toBeTruthy();
+
+      const earlierClose = await write('patch', '/admin/settings', { defaultCloseTime: '09:00' });
+      expect(earlierClose.status).toBe(400);
+      expect(fieldOf(earlierClose).defaultCloseTime).toBeTruthy();
+
+      const sameTime = await write('patch', '/admin/settings', { defaultCloseTime: '10:00' });
+      expect(sameTime.status).toBe(400);
+
+      // 정상 범위면 저장돼요.
+      const ok = await write('patch', '/admin/settings', { defaultCloseTime: '18:00' });
+      expect(ok.status).toBe(200);
+    });
+
+    it('유한한 balanceLimit 이 유한한 chargeMax 보다 작으면 400', async () => {
+      const res = await write('patch', '/admin/settings', {
+        chargeMax: 50000,
+        balanceLimit: 10000,
+      });
+
+      expect(res.status).toBe(400);
+      expect(fieldOf(res).balanceLimit).toBeTruthy();
+      expect(settingsRepo.updateSettingsRow).not.toHaveBeenCalled();
+
+      // 둘 다 유한하고 balanceLimit 이 크거나 같으면 저장돼요.
+      const ok = await write('patch', '/admin/settings', {
+        chargeMax: 50000,
+        balanceLimit: 50000,
+      });
+      expect(ok.status).toBe(200);
+    });
+
+    it('앱을 공개한 상태에서 계좌를 비우면 400 이고 아무것도 바뀌지 않는다', async () => {
+      const res = await write('patch', '/admin/settings', {
+        depositAccountId: null,
+        eventName: '바뀌면 안 되는 이름',
+      });
+
+      expect(res.status).toBe(400);
+      expect(fieldOf(res).depositAccount).toBeTruthy();
+      expect(settingsRepo.updateSettingsRow).not.toHaveBeenCalled();
+      expect(audit.insertAuditLog).not.toHaveBeenCalled();
+      expect(publicSettings.invalidatePublicSettingsCache).not.toHaveBeenCalled();
+    });
+
+    it('계좌가 없는 상태에서 앱을 공개하면 400 (fields.appOpen)', async () => {
+      stored = makeSettings({ appOpen: false, depositAccount: null });
+
+      const res = await write('patch', '/admin/settings', { appOpen: true });
+
+      expect(res.status).toBe(400);
+      expect(fieldOf(res).appOpen).toBeTruthy();
+      expect(settingsRepo.updateSettingsRow).not.toHaveBeenCalled();
+    });
+
+    it('앱을 닫으면서 계좌를 비우는 것은 된다', async () => {
+      const res = await write('patch', '/admin/settings', {
+        appOpen: false,
+        depositAccountId: null,
+      });
+
+      expect(res.status).toBe(200);
+      expect(body<AdminSettings>(res).appOpen).toBe(false);
+      expect(body<AdminSettings>(res).depositAccount).toBeNull();
     });
 
     it('새 입금 계좌를 보내면 등록하고 그 계좌로 바꾼다', async () => {
@@ -413,12 +519,40 @@ describe('SRV-42 설정 · Google 그룹 연결', () => {
       expect(body<AdminSettings>(res).depositAccount).toEqual(DEPOSIT_ACCOUNT);
     });
 
-    it('등록된 계좌 id 로 바꾸고, null 이면 계좌를 비운다', async () => {
+    it('지금 계좌가 아닌 살아 있는 같은 (은행, 계좌번호) 계좌가 있으면 새로 만들지 않고 그 계좌를 고른다', async () => {
+      // 예전에 쓰던 A 계좌 (지금은 B 계좌를 쓰는 중)
+      const previous: AdminDepositAccount = {
+        id: 3,
+        bank: '신한은행',
+        accountNo: '110-222-333',
+        holder: '디지텍 학생회',
+      };
+      depositAccounts.set(previous.id, previous);
+
+      const res = await write('patch', '/admin/settings', {
+        depositAccount: {
+          bank: previous.bank,
+          accountNo: previous.accountNo,
+          holder: '다른 예금주',
+        },
+      });
+
+      expect(res.status).toBe(200);
+      expect(settingsRepo.insertDepositAccount).not.toHaveBeenCalled();
+      expect(body<AdminSettings>(res).depositAccount).toEqual(previous);
+      expect(depositAccounts.size).toBe(2);
+    });
+
+    it('등록된 계좌 id 로 바꾸고, 앱을 닫으면 null 로 계좌를 비운다', async () => {
       const byId = await write('patch', '/admin/settings', { depositAccountId: 2 });
       expect(byId.status).toBe(200);
       expect(body<AdminSettings>(byId).depositAccount).toEqual(DEPOSIT_ACCOUNT);
 
-      const cleared = await write('patch', '/admin/settings', { depositAccountId: null });
+      // 앱을 공개한 채로는 계좌를 비울 수 없어요. (아래 테스트) 닫을 때만 비워요.
+      const cleared = await write('patch', '/admin/settings', {
+        appOpen: false,
+        depositAccountId: null,
+      });
       expect(cleared.status).toBe(200);
       expect(body<AdminSettings>(cleared).depositAccount).toBeNull();
     });
@@ -483,6 +617,25 @@ describe('SRV-42 설정 · Google 그룹 연결', () => {
   });
 
   describe('PUT /admin/group-mapping', () => {
+    it('설정 singleton 행을 먼저 잠그고 그다음 지금 매핑을 읽는다', async () => {
+      const order: string[] = [];
+      settingsRepo.lockSettingsRow.mockImplementation(() => {
+        order.push('lockSettingsRow');
+        return Promise.resolve(1);
+      });
+      settingsRepo.lockGroupMappingEntries.mockImplementation(() => {
+        order.push('lockGroupMappingEntries');
+        return Promise.resolve([]);
+      });
+
+      const res = await write('put', '/admin/group-mapping', {
+        classGroups: [{ classId: 8, groupEmail: 'sdh2503@sdh.hs.kr' }],
+      });
+
+      expect(res.status).toBe(200);
+      expect(order).toEqual(['lockSettingsRow', 'lockGroupMappingEntries']);
+    });
+
     it('없던 반 그룹은 만들고 관리 기록을 남긴다', async () => {
       const res = await write('put', '/admin/group-mapping', {
         classGroups: [{ classId: 8, groupEmail: 'SDH2503@sdh.hs.kr' }],

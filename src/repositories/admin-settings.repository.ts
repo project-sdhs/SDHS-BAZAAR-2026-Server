@@ -43,6 +43,7 @@ interface SettingsRow extends RowDataPacket {
   updated_at: Date;
   updated_by_admin_id: number | null;
   updated_by_name: string | null;
+  updated_by_email: string | null;
   deposit_bank: string | null;
   deposit_account_no: string | null;
   deposit_holder: string | null;
@@ -89,10 +90,14 @@ function toAdminSettings(row: SettingsRow): AdminSettings {
     dailyPaymentNoReset: row.daily_payment_no_reset === 1,
     blockOldQr: row.block_old_qr === 1,
     updatedAt: row.updated_at.toISOString(),
+    // API 계약(AdminRef.name)은 문자열이에요. 이름 없는 관리자 계정은 이메일로 채워요.
     updatedBy:
       row.updated_by_admin_id === null
         ? null
-        : { adminId: row.updated_by_admin_id, name: row.updated_by_name },
+        : {
+            adminId: row.updated_by_admin_id,
+            name: row.updated_by_name ?? row.updated_by_email ?? '',
+          },
   };
 }
 
@@ -108,6 +113,7 @@ const SETTINGS_SELECT = `SELECT s.id, s.event_name,
        CAST(s.balance_limit AS CHAR) AS balance_limit,
        s.refund_window_hours, s.daily_payment_no_reset, s.block_old_qr,
        s.updated_at, s.updated_by_admin_id, a.name AS updated_by_name,
+       a.email AS updated_by_email,
        d.bank_name AS deposit_bank,
        d.account_no AS deposit_account_no,
        d.holder_name AS deposit_holder
@@ -254,6 +260,30 @@ export async function findDepositAccountById(
      WHERE id = ? AND deleted_at IS NULL
      LIMIT 1`,
     [id],
+  );
+
+  return rows[0] ? toDepositAccount(rows[0]) : null;
+}
+
+/**
+ * 살아 있는 입금 계좌 중 같은 (은행, 계좌번호) 하나. (ERD 서버 규칙 46)
+ *
+ * 설정 1행을 잠근 뒤 불러요. 새 계좌를 등록하기 전에 이 조회로 같은 계좌가 있는지 보고,
+ * 있으면 새 행을 만들지 않고 그 계좌를 골라요.
+ */
+export async function findDepositAccountByBankAccountNo(
+  bank: string,
+  accountNo: string,
+  connection?: PoolConnection,
+): Promise<AdminDepositAccount | null> {
+  const executor = connection ?? getPool();
+  const [rows] = await executor.execute<DepositAccountRow[]>(
+    `SELECT id, bank_name, account_no, holder_name
+     FROM deposit_accounts
+     WHERE bank_name = ? AND account_no = ? AND deleted_at IS NULL
+     ORDER BY id
+     LIMIT 1`,
+    [bank, accountNo],
   );
 
   return rows[0] ? toDepositAccount(rows[0]) : null;

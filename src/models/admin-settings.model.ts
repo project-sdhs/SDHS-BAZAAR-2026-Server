@@ -23,8 +23,8 @@ export interface AdminDepositAccount {
 /** 마지막으로 저장한 관리자 (updatedBy) */
 export interface AdminSettingsUpdatedBy {
   adminId: number;
-  /** 관리자 계정에 이름이 없으면 null */
-  name: string | null;
+  /** 관리자 계정 이름. 이름이 비어 있는 계정은 이메일을 써요. (AdminRef.name 은 문자열) */
+  name: string;
 }
 
 /** GET · PATCH /admin/settings 의 응답 */
@@ -94,28 +94,44 @@ const timeString = z
   .regex(/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/, '시간은 HH:mm 형식으로 보내 주세요.')
   .transform((value) => value.slice(0, 5));
 
-/** 입금자명 규칙에서 쓸 수 있는 자리표시자 */
+/**
+ * 입금자명 규칙 자리표시자
+ *
+ * - 학생용 규칙에는 학생을 찾는 {studentNo} 가 꼭 들어가요. (예: `{studentNo} {name}`)
+ * - 코드용 규칙에는 방문객을 찾는 {depositCode} 가 꼭 들어가요. (예: `{depositCode} {name}`)
+ * - {name} 은 두 규칙 모두에서 선택이에요. 은행 내역에 이름이 없어도 입금자를 찾을 수 있어야 해요.
+ * - 두 규칙은 서로의 식별자를 쓰지 않아요. (학생용에 {depositCode}, 코드용에 {studentNo} 는 400)
+ */
+export const STUDENT_DEPOSITOR_NAME_TOKENS = ['{studentNo}', '{name}'] as const;
+export const CODE_DEPOSITOR_NAME_TOKENS = ['{depositCode}', '{name}'] as const;
+
+/** 두 규칙에 나올 수 있는 자리표시자 전부 */
 export const DEPOSITOR_NAME_TOKENS = ['{studentNo}', '{depositCode}', '{name}'] as const;
 
 /**
- * 입금자명 규칙 (예: `{studentNo} {name}`)
+ * 입금자명 규칙 하나를 검사해요.
  *
- * - 쓸 수 있는 자리표시자는 {studentNo} · {depositCode} · {name} 뿐이에요.
- * - 이름이 빠지면 은행 내역과 맞출 수 없어서 {name} 은 꼭 있어야 해요.
+ * - `allowedTokens` 에 없는 자리표시자는 쓸 수 없어요.
+ * - `requiredToken` 은 규칙에 꼭 있어야 해요. (입금 매칭에 필요한 식별자)
  */
-const depositorNameRule = z
-  .string({ error: '입금자명 규칙은 문자열로 보내 주세요.' })
-  .trim()
-  .min(1, '입금자명 규칙을 입력해 주세요.')
-  .max(DEPOSITOR_NAME_RULE_MAX_LENGTH, '입금자명 규칙이 너무 길어요.')
-  .refine(
-    (value) => (value.match(/\{[^}]*\}/g) ?? []).every((token) => isDepositorNameToken(token)),
-    '입금자명 규칙에는 {studentNo} · {depositCode} · {name} 만 쓸 수 있어요.',
-  )
-  .refine((value) => value.includes('{name}'), '입금자명 규칙에는 {name} 이 꼭 들어가야 해요.');
-
-function isDepositorNameToken(token: string): boolean {
-  return (DEPOSITOR_NAME_TOKENS as readonly string[]).includes(token);
+function depositorNameRule(
+  requiredToken: string,
+  allowedTokens: readonly string[],
+  label: '학생용' | '코드용',
+) {
+  return z
+    .string({ error: '입금자명 규칙은 문자열로 보내 주세요.' })
+    .trim()
+    .min(1, '입금자명 규칙을 입력해 주세요.')
+    .max(DEPOSITOR_NAME_RULE_MAX_LENGTH, '입금자명 규칙이 너무 길어요.')
+    .refine(
+      (value) => (value.match(/\{[^}]*\}/g) ?? []).every((token) => allowedTokens.includes(token)),
+      `${label} 입금자명 규칙에는 ${allowedTokens.join(' · ')} 만 쓸 수 있어요.`,
+    )
+    .refine(
+      (value) => value.includes(requiredToken),
+      `${label} 입금자명 규칙에는 ${requiredToken} 이 꼭 들어가야 해요.`,
+    );
 }
 
 const depositAccountInput = z.object(
@@ -168,8 +184,16 @@ export const updateSettingsBody = z
         .nullable()
         .optional(),
       depositAccount: depositAccountInput.nullable().optional(),
-      depositorNameRule: depositorNameRule.optional(),
-      depositorNameRuleWithCode: depositorNameRule.optional(),
+      depositorNameRule: depositorNameRule(
+        '{studentNo}',
+        STUDENT_DEPOSITOR_NAME_TOKENS,
+        '학생용',
+      ).optional(),
+      depositorNameRuleWithCode: depositorNameRule(
+        '{depositCode}',
+        CODE_DEPOSITOR_NAME_TOKENS,
+        '코드용',
+      ).optional(),
       chargeMin: z
         .number({ error: 'chargeMin 은 숫자로 보내 주세요.' })
         .int('chargeMin 은 정수로 보내 주세요.')
