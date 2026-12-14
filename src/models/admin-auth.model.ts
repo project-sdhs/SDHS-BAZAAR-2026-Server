@@ -39,8 +39,11 @@ export type AdminGoogleLoginInput = z.infer<typeof adminGoogleLoginBody>;
 export interface AdminProfile {
   /** 관리자 계정 id (admin_accounts.id) — 앱 회원 id 와 달라요. */
   id: number;
-  /** 계정 이름. DB-07 의 이름은 비어 있을 수 있어요. */
-  name: string | null;
+  /**
+   * 계정 이름. 응답에서는 **항상 문자열**이에요. (API 문서 AdminMe.name)
+   * DB-07 의 이름은 비어 있을 수 있어서, 계정에 이름이 없으면 이메일을 넣어요. (adminNameOf)
+   */
+  name: string;
   /** Google 계정 이메일 (소문자) */
   email: string;
   /** 관리자 · 선생님 · 반장 */

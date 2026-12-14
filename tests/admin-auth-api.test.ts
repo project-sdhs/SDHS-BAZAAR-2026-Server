@@ -52,8 +52,19 @@ vi.mock('../src/db/admin-session.js', () => fakeSessions);
 const app = createApp();
 
 const ADMIN_WEB = 'http://localhost:5173';
-const SESSION_ID = 'aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7dE9f'; // sid 모양 (43자)
-const CSRF_TOKEN = 'cSrF0123456789abcdefghijklmnopqrstuvwxyzABC';
+const WEB_CLIENT_ID = '1234-web.apps.googleusercontent.com';
+
+/** 세션마다 다른 sid · CSRF 토큰 (sid 모양: base64url 43자) */
+function sessionIdOf(index: number): string {
+  return `s${index}`.padEnd(43, 'x');
+}
+function csrfTokenOf(index: number): string {
+  return `csrf-token-${index}`;
+}
+
+let sessionCount = 0;
+const SESSION_ID = sessionIdOf(1);
+const CSRF_TOKEN = csrfTokenOf(1);
 const SESSION_COOKIE = `${ADMIN_SESSION_COOKIE}=${SESSION_ID}`;
 const ID_TOKEN = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.signature';
 
@@ -69,6 +80,12 @@ function fieldsOf(body: unknown): Record<string, string> {
 function setCookies(res: Response): string[] {
   const value: unknown = res.headers['set-cookie'];
   return Array.isArray(value) ? value.map(String) : [];
+}
+
+/** Set-Cookie 헤더에서 sid 쿠키만 `sid=…` 모양으로 꺼내요. (다음 요청의 Cookie 로 그대로 보내요) */
+function sessionCookieOf(res: Response): string {
+  const cookie = setCookies(res).find((value) => value.startsWith(`${ADMIN_SESSION_COOKIE}=`));
+  return cookie?.split(';')[0] ?? '';
 }
 
 function adminAccount(overrides: Partial<AdminAccount> = {}): AdminAccount {
@@ -115,26 +132,31 @@ function identity(overrides: Partial<SocialIdentity> = {}): SocialIdentity {
   };
 }
 
-/** 로그인 요청 (Origin 은 기본으로 백오피스 주소를 보내요) */
-function login(body: unknown = { idToken: ID_TOKEN }) {
-  return request(app)
-    .post('/admin/auth/google')
-    .set('Origin', ADMIN_WEB)
-    .send(body as object);
+/** 로그인 요청 (Origin 은 기본으로 백오피스 주소를 보내요. cookie 를 주면 그 브라우저의 이전 세션을 함께 보내요) */
+function login(body: unknown = { idToken: ID_TOKEN }, cookie?: string) {
+  const req = request(app).post('/admin/auth/google').set('Origin', ADMIN_WEB);
+  if (cookie !== undefined) {
+    req.set('Cookie', cookie);
+  }
+  return req.send(body as object);
 }
 
 beforeEach(() => {
   vi.stubEnv('ADMIN_WEB_ORIGINS', ADMIN_WEB);
+  vi.stubEnv('GOOGLE_WEB_CLIENT_IDS', WEB_CLIENT_ID);
   fakeSessions.store.clear();
+  sessionCount = 0;
 
   fakeSessions.createAdminSession.mockImplementation((adminAccountId: number) => {
+    sessionCount += 1;
+    const sessionId = sessionIdOf(sessionCount);
     const session = {
       adminAccountId,
-      csrfToken: CSRF_TOKEN,
+      csrfToken: csrfTokenOf(sessionCount),
       createdAt: '2026-12-14T00:00:00.000Z',
     };
-    fakeSessions.store.set(SESSION_ID, session);
-    return Promise.resolve({ sessionId: SESSION_ID, session });
+    fakeSessions.store.set(sessionId, session);
+    return Promise.resolve({ sessionId, session });
   });
   fakeSessions.getAdminSession.mockImplementation((sessionId: string) =>
     Promise.resolve(fakeSessions.store.get(sessionId) ?? null),
@@ -194,7 +216,10 @@ describe('POST /admin/auth/google', () => {
   it('Google ID 토큰을 확인해 이메일로 관리자 계정을 찾고 로그인 시각을 남긴다', async () => {
     await login();
 
-    expect(fakeVerifier.verifySocialToken).toHaveBeenCalledWith('google', ID_TOKEN);
+    // 백오피스는 웹 클라이언트 audience 만 허용해요. (앱 클라이언트 토큰은 401)
+    expect(fakeVerifier.verifySocialToken).toHaveBeenCalledWith('google', ID_TOKEN, {
+      audiences: [WEB_CLIENT_ID],
+    });
     expect(fakeAccounts.findByEmail).toHaveBeenCalledWith('jaewon@example.com');
     expect(fakeAccounts.updateLastLogin).toHaveBeenCalledWith(7);
     expect(fakeSessions.createAdminSession).toHaveBeenCalledWith(7);
@@ -362,6 +387,85 @@ describe('POST /admin/auth/google', () => {
       60,
     );
   });
+
+  it('계정에 이름이 없으면 name 에 이메일을 넣는다 (AdminMe.name 은 필수 문자열)', async () => {
+    fakeAccounts.findByEmail.mockResolvedValue(adminAccount({ name: null }));
+
+    const res = await login();
+
+    expect(res.status).toBe(200);
+    const body = bodyOf<AdminProfile>(res);
+    expect(body.name).toBe('jaewon@example.com');
+    expect(typeof body.name).toBe('string');
+  });
+
+  it('계정 이름이 공백뿐이어도 name 에 이메일을 넣는다', async () => {
+    fakeAccounts.findByEmail.mockResolvedValue(adminAccount({ name: '   ' }));
+
+    const res = await login();
+
+    expect(res.status).toBe(200);
+    expect(bodyOf<AdminProfile>(res).name).toBe('jaewon@example.com');
+  });
+});
+
+describe('재로그인 · 이전 세션 폐기', () => {
+  it('재로그인하면 이전 sid 를 폐기하고 새 sid · CSRF 토큰을 발급한다', async () => {
+    const first = await login();
+    const firstCookie = sessionCookieOf(first);
+    const firstSid = sessionIdOf(1);
+    const firstCsrf = bodyOf<AdminProfile>(first).csrfToken;
+
+    // 재로그인 전에는 이 세션으로 내 정보를 읽을 수 있어요.
+    expect((await request(app).get('/admin/me').set('Cookie', firstCookie)).status).toBe(200);
+
+    const second = await login({ idToken: ID_TOKEN }, firstCookie);
+
+    expect(second.status).toBe(200);
+    const secondCookie = sessionCookieOf(second);
+    const secondCsrf = bodyOf<AdminProfile>(second).csrfToken;
+
+    // 새 sid · CSRF 토큰이에요.
+    expect(secondCookie).not.toBe(firstCookie);
+    expect(secondCookie.split('=')[1]).toBe(sessionIdOf(2));
+    expect(secondCsrf).not.toBe(firstCsrf);
+
+    // 이전 세션은 폐기됐어요.
+    expect(fakeSessions.deleteAdminSession).toHaveBeenCalledWith(firstSid);
+    expect(fakeSessions.store.has(firstSid)).toBe(false);
+
+    // 새 sid 로는 읽히고, 이전 sid 는 401 이에요.
+    expect((await request(app).get('/admin/me').set('Cookie', secondCookie)).status).toBe(200);
+
+    const oldRes = await request(app).get('/admin/me').set('Cookie', firstCookie);
+    expect(oldRes.status).toBe(401);
+    expect(oldRes.body).toMatchObject({ code: 'UNAUTHORIZED' });
+  });
+
+  it('다른 기기의 세션은 재로그인 뒤에도 그대로 살아 있다', async () => {
+    const deviceA = await login();
+    const deviceB = await login();
+    const cookieB = sessionCookieOf(deviceB);
+
+    const reloginA = await login({ idToken: ID_TOKEN }, sessionCookieOf(deviceA));
+
+    expect(reloginA.status).toBe(200);
+    expect(fakeSessions.store.has(sessionIdOf(1))).toBe(false); // A 가 보낸 이전 세션만 폐기
+    expect(fakeSessions.store.has(sessionIdOf(2))).toBe(true); // B 세션은 유지
+    expect((await request(app).get('/admin/me').set('Cookie', cookieB)).status).toBe(200);
+  });
+
+  it('로그인이 실패하면(403) 이전 세션은 폐기하지 않는다', async () => {
+    const first = await login();
+    const cookie = sessionCookieOf(first);
+
+    fakeAccounts.findByEmail.mockResolvedValue(null);
+    const res = await login({ idToken: ID_TOKEN }, cookie);
+
+    expect(res.status).toBe(403);
+    expect(fakeSessions.deleteAdminSession).not.toHaveBeenCalled();
+    expect((await request(app).get('/admin/me').set('Cookie', cookie)).status).toBe(200);
+  });
 });
 
 describe('GET /admin/me', () => {
@@ -417,6 +521,22 @@ describe('GET /admin/me', () => {
 
     expect(res.status).toBe(401);
     expect(fakeSessions.deleteAdminSession).toHaveBeenCalledWith(SESSION_ID);
+  });
+
+  it('계정에 이름이 없으면 name 에 이메일을 넣는다 (로그인과 같은 규칙)', async () => {
+    fakeSessions.store.set(SESSION_ID, {
+      adminAccountId: 7,
+      csrfToken: CSRF_TOKEN,
+      createdAt: '2026-12-14T00:00:00.000Z',
+    });
+    fakeAccounts.findById.mockResolvedValue(adminAccount({ name: null }));
+
+    const res = await request(app).get('/admin/me').set('Cookie', SESSION_COOKIE);
+
+    expect(res.status).toBe(200);
+    const body = bodyOf<AdminProfile>(res);
+    expect(body.name).toBe('jaewon@example.com');
+    expect(typeof body.name).toBe('string');
   });
 });
 

@@ -4,6 +4,7 @@ import type { ParsedQs } from 'qs';
 
 import {
   clearAdminSessionCookie,
+  readAdminSessionCookie,
   setAdminSessionCookie,
   type AdminAuthLocals,
 } from '../middlewares/admin-auth.js';
@@ -19,15 +20,19 @@ type AdminLoginLocals = ValidatedRequestLocals<{ body: typeof adminGoogleLoginBo
  * POST /admin/auth/google — Google 로그인 (200)
  *
  * 성공하면 세션 쿠키(sid)를 심고, 담당 범위 · CSRF 토큰을 돌려줘요.
+ * 요청에 실려 온 이전 세션(같은 브라우저의 sid)은 폐기하고 **새 sid · CSRF 토큰**을 발급해요.
  * 계정이 없거나 사용 중지면 403 NOT_ADMIN, 토큰이 잘못됐으면 401 UNAUTHORIZED.
  */
 export async function loginWithGoogle(
-  _req: Request<ParamsDictionary, unknown, unknown, ParsedQs, AdminLoginLocals>,
+  req: Request<ParamsDictionary, unknown, unknown, ParsedQs, AdminLoginLocals>,
   res: Response<AdminProfile, AdminLoginLocals>,
 ): Promise<void> {
   const { idToken } = res.locals.validated.body;
 
-  const { profile, sessionId } = await adminAuthService.loginWithGoogle(idToken);
+  const { profile, sessionId } = await adminAuthService.loginWithGoogle(
+    idToken,
+    readAdminSessionCookie(req),
+  );
   setAdminSessionCookie(res, sessionId);
 
   res.status(200).json(profile);

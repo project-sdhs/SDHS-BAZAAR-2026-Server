@@ -16,6 +16,8 @@ import { adminGoogleLoginBody } from '../models/admin-auth.model.js';
  * 2. 요청 횟수 제한 — IP 기준 로그인 정책(1분에 300번), 넘으면 429 RATE_LIMITED (Retry-After)
  * 3. 본문 검증 — idToken 이 비었거나 문자열이 아니면 400 VALIDATION_FAILED (fields.idToken)
  * 4. 토큰 확인 · 계정 확인 · 세션 만들기 — 서비스가 해요. (401 UNAUTHORIZED · 403 NOT_ADMIN)
+ *    토큰의 audience 는 백오피스 웹 클라이언트 ID(GOOGLE_WEB_CLIENT_IDS)만 받고, 세션을 다시 만들면서
+ *    요청 쿠키의 이전 sid 는 폐기해요.
  *
  * 로그아웃 · 내 정보는 세션 쿠키(sid)가 있어야 하고, 로그아웃(POST)은 CSRF 토큰까지 확인해요.
  */
