@@ -222,6 +222,16 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
+### 크레딧 조정 (SRV-39)
+
+`POST /admin/users/{userId}/credit-adjustments` — 백오피스 세션 쿠키(`sid`)와 `X-CSRF-Token` 헤더가 필요해요. (SRV-06 · SRV-33)
+
+- **관리자만** 할 수 있어요. 선생님 · 반장 계정은 `403` `NOT_ADMIN`, 세션이 없거나 만료되면 `401` `UNAUTHORIZED`, Origin(`ADMIN_WEB_ORIGINS`) · CSRF 토큰이 틀리면 `403` `FORBIDDEN` 이에요.
+- 본문: `{ "amount": -5000, "reason": "같은 입금으로 두 번 승인된 충전 정정" }` — `amount` 는 **0 이 아닌 정수**(양수면 지급, 음수면 차감), `reason` 은 필수 1~200자예요. 아니면 `400` `VALIDATION_FAILED` (`fields.amount` · `fields.reason`) 이고, `userId` 가 1 이상의 정수가 아니면 `fields.userId` 예요.
+- 응답(201): `{ "id": 12, "userId": 1042, "amount": -5000, "reason": "같은 입금으로 두 번 승인된 충전 정정", "balanceBefore": 17400, "balanceAfter": 12400, "adjustedBy": { "adminId": 1, "name": "정하늘" }, "adjustedAt": "2026-10-23T02:20:00.000Z" }`. `id` 는 원장 항목 id, `adjustedAt` 은 그 원장 행의 `created_at` 이에요. `adjustedBy.name` 은 **항상 문자열**이에요. 관리자 계정(`admin_accounts.name`)은 이름이 없을 수 있지만(DB 컬럼은 nullable), 그때는 세션으로 확인한 관리자 이메일을 대신 넣어요.
+- 없는 회원 · 탈퇴한 회원은 `404` `NOT_FOUND`, 차감액이 잔액보다 크면 `409` `INSUFFICIENT_CREDIT` (`balance` · `total` · `shortfall`) 이고, 이때는 원장 · 잔액 · 관리 기록 어디에도 아무것도 남지 않아요.
+- 한 번의 호출이 **트랜잭션 하나**예요. 잔액 · 원장(`adjustment` 한 줄)은 SRV-44 공통 함수(`recordAdjustmentInTransaction`)가 처리하고, 같은 트랜잭션에서 관리 기록(`credit.adjust`, 바꾸기 전 · 뒤 잔액 · 사유 · 요청 ID)을 남겨요. (SRV-14) 그래서 원장에만 남고 관리 기록이 빠지는 상태가 되지 않아요.
+
 ## 폴더 구조
 
 요청 흐름: `routes` → `controllers` → `services` → `repositories`

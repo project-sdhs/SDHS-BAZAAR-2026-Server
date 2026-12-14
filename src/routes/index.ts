@@ -1,6 +1,7 @@
 import { Router } from 'express';
 
 import { adminAuthRouter } from './admin-auth.routes.js';
+import { adminCreditRouter } from './admin-credit.routes.js';
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
@@ -52,3 +53,6 @@ router.use('/booths', boothDetailRouter);
 router.use(chargeRouter);
 // 크레딧 잔액은 /me/credit, 거래 내역은 /transactions 라서 루트에 붙여요. (SRV-25)
 router.use(creditRouter);
+
+// 백오피스 크레딧 조정은 /admin/users/{userId}/credit-adjustments 라서 루트에 붙여요. (SRV-39)
+router.use(adminCreditRouter);
