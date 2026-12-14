@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { adminSettingsRouter } from './admin-settings.routes.js';
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
@@ -43,3 +44,6 @@ router.use('/booths', boothDetailRouter);
 router.use(chargeRouter);
 // 크레딧 잔액은 /me/credit, 거래 내역은 /transactions 라서 루트에 붙여요. (SRV-25)
 router.use(creditRouter);
+
+// 설정 — 바자회 설정 · Google 그룹 연결 (SRV-42)
+router.use('/admin', adminSettingsRouter);

@@ -83,6 +83,10 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `GET /transactions`        | `?type=charge\|purchase&limit=30&cursor=…` → `200` `{ "items": [거래, …], "summary", "nextCursor" }` · `400`                                                 |
 | `POST /credits/charge`     | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중(pending)인 내 요청이 있으면 `200` 그 요청 · 같은 키에 다른 금액이면 `422` |
 | `GET /credits/charge/{id}` | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                                                         |
+| `GET /admin/settings`      | `200` 바자회 설정 (기간 · 앱 공개 · 입금 계좌 · 입금자명 규칙 · 한도 · QR 정책 · 수정자) · 백오피스 세션 + 관리자 · 선생님만 (`403` `NOT_ADMIN`)             |
+| `PATCH /admin/settings`    | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                  |
+| `GET /admin/group-mapping` | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                   |
+| `PUT /admin/group-mapping` | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`  |
 | 없는 경로                  | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
 | 잘못된 본문                | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
 
@@ -200,6 +204,21 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
     - `refId` 는 충전 요청 id · 결제 id 이고, **환불은 원래 결제 id** (앱이 결제 상세를 열 수 있게) · 조정은 원장 id 예요.
   - 페이지는 **(시각, id) 내림차순**이고, `cursor` 는 그 두 값과 출처를 담은 **base64url** 이에요. 같은 밀리초에 원장과 충전 요청이 섞여도 다음 페이지가 빠지거나 겹치지 않아요. cursor 모양 · 값이 틀리면 `400` (`fields.cursor`) 이에요.
   - 쿼리가 틀리면 `400 VALIDATION_FAILED` 이고 `fields` 에 칸별 이유가 붙어요. (예: `fields.type`, `fields.limit`, `fields.cursor`)
+
+### 설정 · Google 그룹 연결 (SRV-42)
+
+백오피스(관리자 웹)에서는 **관리자 · 선생님**만 써요. 반장이 부르면 `403 NOT_ADMIN` 이고, 바꾸는 요청(`PATCH` · `PUT`)은 세션 쿠키와 함께 `Origin` · `X-CSRF-Token` 이 맞아야 해요. (SRV-06 · SRV-09)
+
+- `GET /admin/settings` — 바자회 설정 한 벌을 돌려줘요. `eventStartDate` · `eventEndDate` 는 `YYYY-MM-DD`, `defaultOpenTime` · `defaultCloseTime` 은 `HH:mm` 이고, 금액 한도(`chargeMax` · `balanceLimit`)는 제한이 없으면 `null` 이에요. `depositAccount` 는 지금 쓰는 계좌 `{ id, bank, accountNo, holder }` (없으면 `null`), `updatedBy` 는 마지막으로 저장한 관리자 `{ adminId, name }` (한 번도 저장하지 않았으면 `null`) 예요.
+- `PATCH /admin/settings` — 바꿀 값만 보내고, 보내지 않은 값은 그대로 둬요. **API 문서에 본문 표가 없어 응답 필드에 맞춰 정했어요.**
+  - `eventName` · `eventStartDate` · `eventEndDate` · `defaultOpenTime` · `defaultCloseTime` · `appOpen` · `depositorNameRule` · `depositorNameRuleWithCode` · `chargeMin` · `chargeMax` · `balanceLimit` · `refundWindowHours` · `dailyPaymentNoReset` · `blockOldQr`
+  - 입금 계좌는 두 방법 중 **하나만** 보내요. `depositAccountId` 는 이미 등록된 계좌로 바꾸고(없는 id 면 `400`, `null` 이면 계좌 없음), `depositAccount` `{ bank, accountNo, holder }` 는 새 계좌를 등록해 그 계좌로 바꿔요. 지금 계좌와 같은 값을 보내면 새 계좌를 만들지 않고, 이전 계좌는 지우지 않고 이력으로 남겨요. (`GET /admin/deposit-accounts` 에 `current: false` 로 보여요)
+  - 값 사이의 약속은 `400 VALIDATION_FAILED` + `fields` 로 알려 줘요. 시작일이 종료일보다 늦거나, `chargeMax` · `balanceLimit` 이 `chargeMin` 보다 작으면 안 돼요. 입금자명 규칙은 `{studentNo}` · `{depositCode}` · `{name}` 만 쓸 수 있고 `{name}` 이 꼭 들어가요.
+  - 저장은 설정 1행을 `FOR UPDATE` 로 잠근 뒤 관리 기록 `settings.update`(누가 · 전후 값 · 요청 ID)와 **같은 트랜잭션**에서 해요. (SRV-14) 커밋이 끝나면 공개 설정 캐시(`settings:public`)를 지워서 `GET /settings/public` 이 바뀐 값을 바로 내려줘요. (SRV-20)
+- `GET /admin/group-mapping` — 반 그룹 `{ class: { id, grade, classNo, name }, groupEmail, lastMemberCount }` 와 선생님 그룹 `{ groupEmail, displayName, lastMemberCount }` 를 돌려줘요. `lastMemberCount` 는 그 그룹으로 연결된 학교 명부 인원(`school_members.google_group_id`)이에요.
+- `PUT /admin/group-mapping` — **보낸 배열만** 통째로 바꿔요. 배열을 빼면 그 종류는 지금 연결을 그대로 둬요. `classGroups` 는 `{ classId, groupEmail }`, `teacherGroups` 는 `{ groupEmail, displayName }` 이고, 빈 배열을 보내면 그 종류를 모두 해제해요.
+  - 같은 반 · 같은 그룹 이메일이 두 번 나오면 `400` 이에요. 반 그룹은 반(`classId`)으로 맞추고, 선생님 그룹은 이메일로 맞춰요. 목록에서 빠진 연결은 지워요. (`deleted_at` 만 채워서 동기화 기록이 가리키는 행은 남겨요)
+  - 없는 반 · 이미 다른 연결이 쓰는 이메일은 `400` (`fields`) 이고, 바뀐 연결마다 관리 기록 `google_group.create` · `google_group.update` · `google_group.delete` 를 남겨요. (SRV-14)
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
 
