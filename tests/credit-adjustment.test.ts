@@ -171,6 +171,19 @@ describe('POST /admin/users/{userId}/credit-adjustments (SRV-39 크레딧 조정
     expect(credit.updateUserCreditBalance).toHaveBeenCalledWith({}, 1042, 12400);
   });
 
+  it('이름이 없는 관리자 계정이면 adjustedBy.name 에 세션으로 확인한 이메일이 들어간다', async () => {
+    accounts.findById.mockResolvedValue({ ...admin, name: null });
+    mockSuccessfulAdjustment();
+
+    const res = await post({ amount: 1000, reason: '이름 없는 관리자 지급' });
+
+    expect(res.status).toBe(201);
+    const body = bodyOf<CreditAdjustment>(res);
+    // 응답 타입은 string — DB 이름이 NULL 이면 세션으로 확인한 이메일로 채워요.
+    expect(body.adjustedBy).toEqual({ adminId: admin.id, name: admin.email });
+    expect(typeof body.adjustedBy.name).toBe('string');
+  });
+
   it('지급(양수)이면 잔액이 늘고, 관리 기록에 앞뒤 잔액과 사유가 남는다', async () => {
     mockSuccessfulAdjustment(1000);
 

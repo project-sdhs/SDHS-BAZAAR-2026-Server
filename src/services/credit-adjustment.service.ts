@@ -1,5 +1,8 @@
 import type { AdminRole } from '../models/admin-account.model.js';
-import type { CreditAdjustment } from '../models/credit-adjustment.model.js';
+import {
+  resolveAdjustmentActorName,
+  type CreditAdjustment,
+} from '../models/credit-adjustment.model.js';
 import * as auditLogRepository from '../repositories/audit-log.repository.js';
 import { findLedgerEntryCreatedAt } from '../repositories/credit-adjustment.repository.js';
 import { withTransaction } from '../db/transaction.js';
@@ -25,7 +28,7 @@ import { recordAdjustmentInTransaction } from './credit.service.js';
 /** 컨트롤러가 넘기는 값 (로그인한 관리자 · 조정 대상 · 금액 · 사유) */
 export interface CreditAdjustmentInput {
   /** 세션으로 확인한 관리자 계정 (res.locals.admin.account) */
-  admin: { id: number; name: string | null; role: AdminRole };
+  admin: { id: number; email: string; name: string | null; role: AdminRole };
   /** 조정 대상 회원 id */
   userId: number;
   /** 0 이 아닌 정수 (양수 지급 · 음수 차감) */
@@ -74,7 +77,8 @@ export async function adjustUserCredit(input: CreditAdjustmentInput): Promise<Cr
       reason,
       balanceBefore,
       balanceAfter: entry.balanceAfter,
-      adjustedBy: { adminId: input.admin.id, name: input.admin.name },
+      // DB 이름이 NULL 이어도 응답은 문자열: 이름이 없으면 세션으로 확인한 이메일을 넣어요.
+      adjustedBy: { adminId: input.admin.id, name: resolveAdjustmentActorName(input.admin) },
       adjustedAt: adjustedAt.toISOString(),
     };
   });

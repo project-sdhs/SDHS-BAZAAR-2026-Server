@@ -30,7 +30,8 @@ export async function createCreditAdjustment(
 
   res.status(201).json(
     await creditAdjustmentService.adjustUserCredit({
-      admin: { id: account.id, name: account.name, role: account.role },
+      // 세션으로 확인한 관리자 (이름이 NULL 이면 응답은 이메일로 채워요 — 서비스가 처리)
+      admin: { id: account.id, email: account.email, name: account.name, role: account.role },
       userId: Number(userId),
       amount,
       reason,

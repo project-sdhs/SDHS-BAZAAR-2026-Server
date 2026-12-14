@@ -47,8 +47,31 @@ export const creditAdjustmentParams = z.object({
 /** 조정을 한 관리자 (관리자 계정 id · 이름) */
 export interface AdjustmentActor {
   adminId: number;
-  /** 관리자 계정에 이름이 없으면 null (백오피스가 이메일로 대신 보여 줘요) */
+  /**
+   * 관리자 표시 이름 — 항상 문자열이에요.
+   *
+   * `admin_accounts.name` 은 DB 에서 NULL 을 허용하지만(이름 없는 관리자 계정), API 응답은 이름을
+   * 문자열로 보여 줘요. 이름이 없는 계정이면 세션으로 확인한 관리자 이메일을 대신 넣어요.
+   * (`resolveAdjustmentActorName`)
+   */
+  name: string;
+}
+
+/** 응답의 관리자 이름을 정할 때 필요한 관리자 계정 값 (res.locals.admin.account 에서) */
+export interface AdjustmentActorSource {
+  email: string;
   name: string | null;
+}
+
+/**
+ * 응답 `adjustedBy.name` 에 넣을 값.
+ *
+ * DB 컬럼(`admin_accounts.name`)이 nullable 인 것과 응답 타입(`string`)은 별개예요. 이름이 없으면
+ * (NULL · 공백뿐) 세션으로 확인한 관리자 이메일로 채워서 항상 문자열이 나가게 해요.
+ */
+export function resolveAdjustmentActorName(admin: AdjustmentActorSource): string {
+  const name = admin.name?.trim();
+  return name ? name : admin.email;
 }
 
 /** `POST /admin/users/{userId}/credit-adjustments` 응답 (201) */
