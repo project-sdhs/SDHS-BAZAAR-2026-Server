@@ -2,7 +2,6 @@ import type { ResultSetHeader, RowDataPacket } from 'mysql2';
 import type { Pool, PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
-import type { BoothMenu } from '../models/booth-detail.model.js';
 import type { PaymentDetail, PaymentLine, PaymentSource } from '../models/payment.model.js';
 
 /**
@@ -11,6 +10,7 @@ import type { PaymentDetail, PaymentLine, PaymentSource } from '../models/paymen
  * - 결제 · 결제 번호 · 원장은 한 트랜잭션이어야 해서, 잠금이 필요한 함수는 호출자의 connection 을 받아요.
  * - 결제 번호(`booth_daily_payment_counters`)는 부스 행을 먼저 잠근 트랜잭션 안에서만 올려요.
  *   (테이블에 (booth_id, business_date) 고유 키가 없어서, 부스 행 잠금이 같은 부스의 동시 결제를 줄 세워요)
+ * - 결제 시각(`paid_at`)과 결제일(`business_date`)은 트랜잭션에서 읽은 DB 시각 T 하나에서 나와요. (ERD 규칙 6)
  */
 
 /** QR 코드 한 건 */
@@ -29,19 +29,30 @@ interface SettingRow extends RowDataPacket {
   block_old_qr: number;
 }
 
-interface MenuRow extends RowDataPacket {
+interface PaymentMenuRow extends RowDataPacket {
   id: number;
+  booth_id: number;
   name: string;
-  description: string | null;
   price: string | number;
   on_sale: number;
-  sort_order: number;
-  image_url: string | null;
+  deleted_at: Date | null;
 }
 
 interface CounterRow extends RowDataPacket {
   id: number;
   last_no: number;
+}
+
+interface LastNoRow extends RowDataPacket {
+  last_no: string | number;
+}
+
+interface DailyPaymentNoResetRow extends RowDataPacket {
+  daily_payment_no_reset: number;
+}
+
+interface TransactionTimeRow extends RowDataPacket {
+  now_ms: string;
 }
 
 interface StoredPaymentRow extends RowDataPacket {
@@ -112,45 +123,82 @@ export async function isOldQrBlocked(): Promise<boolean> {
 }
 
 /**
- * 결제 화면에 보여 줄 부스 메뉴 (품절 포함 · 표시 순서).
- * 결제 트랜잭션 안에서는 같은 connection 을 넘겨 결제와 같은 시점의 가격을 읽어요.
+ * 설정의 `daily_payment_no_reset` (결제 번호를 날짜마다 1부터 다시 셀지).
+ * 켜져 있으면(`true`) 날짜마다 1 부터, 꺼져 있으면(`false`) 직전 날짜 마지막 번호 + 1 부터예요. (ERD 규칙 12)
+ * 설정 행이 없으면 기본값 `true` 로 봐요. (마이그레이션 025 의 DEFAULT TRUE)
  */
-export async function findBoothMenus(
-  boothId: number,
-  connection?: PoolConnection,
-): Promise<BoothMenu[]> {
-  const executor = connection ?? getPool();
+export async function isDailyPaymentNoReset(connection: PoolConnection): Promise<boolean> {
+  const [rows] = await connection.execute<DailyPaymentNoResetRow[]>(
+    `SELECT daily_payment_no_reset
+     FROM bazaar_settings
+     WHERE deleted_at IS NULL
+     ORDER BY id DESC
+     LIMIT 1`,
+  );
 
-  const [rows] = await executor.execute<MenuRow[]>(
-    `SELECT id, name, description, price, on_sale, sort_order, image_url
+  const row = rows[0];
+
+  return row ? row.daily_payment_no_reset === 1 : true;
+}
+
+/** 결제에 쓸 메뉴 한 건 (`findMenusForPayment`) */
+export interface PaymentMenu {
+  id: number;
+  /** 이 메뉴가 속한 부스 id */
+  boothId: number;
+  name: string;
+  price: number;
+  onSale: boolean;
+  /** 지운 메뉴인지 (`deleted_at` 이 있음) */
+  deleted: boolean;
+}
+
+/**
+ * 결제 요청에 담긴 메뉴를 메뉴 id 로 읽어요. (다른 부스 메뉴 · 삭제된 메뉴도 구분하려고 지운 것도 함께 읽어요)
+ *
+ * 이 부스 메뉴가 아닌 id 를 400 으로, 이 부스 메뉴가 품절 · 삭제된 경우를 409 로 가르기 위해
+ * `booth_id` · `on_sale` · `deleted_at` 을 함께 돌려줘요.
+ * 결제 트랜잭션 안에서 같은 connection 을 넘겨 결제와 같은 시점의 가격을 읽어요.
+ */
+export async function findMenusForPayment(
+  connection: PoolConnection,
+  menuIds: readonly number[],
+): Promise<PaymentMenu[]> {
+  if (menuIds.length === 0) {
+    return [];
+  }
+
+  const [rows] = await connection.query<PaymentMenuRow[]>(
+    `SELECT id, booth_id, name, price, on_sale, deleted_at
      FROM menus
-     WHERE booth_id = ?
-       AND deleted_at IS NULL
-     ORDER BY sort_order, id`,
-    [boothId],
+     WHERE id IN (?)`,
+    [menuIds],
   );
 
   return rows.map((row) => ({
     id: row.id,
+    boothId: row.booth_id,
     name: row.name,
-    description: row.description,
     price: Number(row.price),
     onSale: row.on_sale === 1,
-    sortOrder: row.sort_order,
-    imageUrl: row.image_url,
+    deleted: row.deleted_at !== null,
   }));
 }
 
 /**
- * 부스의 다음 결제 번호를 예약해요. (1부터 · 한국 날짜 기준)
+ * 부스의 다음 결제 번호를 예약해요. (한국 날짜 기준 · ERD 규칙 12)
+ *
+ * - 그날 카운터가 있으면 `last_no + 1`
+ * - 그날 첫 결제면 `dailyReset` 이 켜져 있을 때 `1`, 꺼져 있을 때 직전 날짜까지 쓴 마지막 번호 + 1
  *
  * **호출자가 같은 트랜잭션에서 부스 행을 먼저 잠가야 해요.** (`findBoothOperation(boothId, connection)`)
- * 그러면 같은 부스의 결제가 줄을 서서 번호가 겹치지 않아요.
+ * 그러면 같은 부스의 결제가 줄을 서서 번호가 겹치지 않아요. (다음 날 첫 결제 두 건이 동시에 와도 카운터는 하나예요)
  */
 export async function reservePaymentNo(
   connection: PoolConnection,
   boothId: number,
   businessDate: string,
+  dailyReset: boolean,
 ): Promise<number> {
   const [rows] = await connection.execute<CounterRow[]>(
     `SELECT id, last_no
@@ -166,29 +214,80 @@ export async function reservePaymentNo(
 
   const row = rows[0];
 
-  if (!row) {
+  if (row) {
+    const nextNo = row.last_no + 1;
+
     await connection.execute<ResultSetHeader>(
-      `INSERT INTO booth_daily_payment_counters (booth_id, business_date, last_no)
-       VALUES (?, ?, 1)`,
-      [boothId, businessDate],
+      `UPDATE booth_daily_payment_counters
+       SET last_no = ?
+       WHERE id = ?`,
+      [nextNo, row.id],
     );
 
-    return 1;
+    return nextNo;
   }
 
-  const nextNo = row.last_no + 1;
+  // 그날 첫 결제예요. 설정이 꺼져 있으면 어제까지 쓴 번호 뒤에서 이어 가요.
+  const nextNo =
+    (dailyReset ? 0 : await findLastPaymentNoBefore(connection, boothId, businessDate)) + 1;
 
   await connection.execute<ResultSetHeader>(
-    `UPDATE booth_daily_payment_counters
-     SET last_no = ?
-     WHERE id = ?`,
-    [nextNo, row.id],
+    `INSERT INTO booth_daily_payment_counters (booth_id, business_date, last_no)
+     VALUES (?, ?, ?)`,
+    [boothId, businessDate, nextNo],
   );
 
   return nextNo;
 }
 
-/** 결제 한 건을 넣고 id 를 돌려줘요. (completed · 결제 시각은 지금) */
+/**
+ * 그 부스가 `businessDate` 전까지 쓴 마지막 결제 번호. (없으면 0)
+ *
+ * 카운터와 결제 행을 함께 봐요. 카운터가 없거나 비어 있는 날이 있어도 번호가 겹치지 않게요.
+ */
+async function findLastPaymentNoBefore(
+  connection: PoolConnection,
+  boothId: number,
+  businessDate: string,
+): Promise<number> {
+  const [rows] = await connection.execute<LastNoRow[]>(
+    `SELECT COALESCE(MAX(used_no), 0) AS last_no
+     FROM (
+       SELECT last_no AS used_no
+       FROM booth_daily_payment_counters
+       WHERE booth_id = ?
+         AND business_date < ?
+         AND deleted_at IS NULL
+       UNION ALL
+       SELECT payment_no AS used_no
+       FROM payments
+       WHERE booth_id = ?
+         AND business_date < ?
+         AND deleted_at IS NULL
+     ) used`,
+    [boothId, businessDate, boothId, businessDate],
+  );
+
+  return Number(rows[0]?.last_no ?? 0);
+}
+
+/**
+ * 트랜잭션 안에서 지금 DB 시각 T 를 읽어요. (ERD 규칙 6)
+ *
+ * 결제 시각(`paid_at`)과 결제일(`business_date`)을 이 T 하나로 정해요.
+ * 자정 직전에 들어온 요청이 잠금을 기다렸다 자정 뒤에 저장되더라도, 결제일과 결제 시각이 어긋나지 않아요.
+ *
+ * 시간대에 기대지 않도록 epoch 밀리초로 받아요. (세션 시간대가 UTC 가 아니어도 같은 순간이에요)
+ */
+export async function readTransactionTime(connection: PoolConnection): Promise<Date> {
+  const [rows] = await connection.query<TransactionTimeRow[]>(
+    'SELECT CAST(ROUND(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000) AS CHAR) AS now_ms',
+  );
+
+  return new Date(Number(rows[0]?.now_ms));
+}
+
+/** 결제 한 건을 넣고 id 를 돌려줘요. (completed · 결제 시각은 트랜잭션에서 읽은 T) */
 export interface NewPayment {
   userId: number;
   boothId: number;
@@ -196,6 +295,8 @@ export interface NewPayment {
   paymentNo: number;
   total: number;
   businessDate: string;
+  /** 트랜잭션에서 읽은 결제 시각 T (`readTransactionTime`) — `businessDate` 와 같은 시각이에요. */
+  paidAt: Date;
   /** 앱이 보낸 Idempotency-Key (소문자 · 36자) */
   idempotencyKey: string;
   /** 요청 본문 SHA-256 (middlewares/idempotency.ts 의 requestHashOf) */
@@ -210,13 +311,15 @@ export async function insertPayment(
     `INSERT INTO payments
        (user_id, booth_id, source, status, payment_no, total_amount, paid_at,
         business_date, idempotency_key, request_hash)
-     VALUES (?, ?, ?, 'completed', ?, ?, CURRENT_TIMESTAMP(3), ?, ?, ?)`,
+     VALUES (?, ?, ?, 'completed', ?, ?, FROM_UNIXTIME(? / 1000), ?, ?, ?)`,
     [
       payment.userId,
       payment.boothId,
       payment.source,
       payment.paymentNo,
       payment.total,
+      // epoch 밀리초로 넘겨 세션 시간대와 상관없이 같은 순간을 넣어요.
+      payment.paidAt.getTime(),
       payment.businessDate,
       payment.idempotencyKey,
       payment.requestHash,

@@ -4,6 +4,7 @@ import type { Response } from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApp } from '../src/app.js';
+import { logger } from '../src/config/logger.js';
 import { requestHashOf } from '../src/middlewares/idempotency.js';
 import type { BoothSummary } from '../src/models/booth-detail.model.js';
 import type { PaymentDetail, QrPayInfo } from '../src/models/payment.model.js';
@@ -27,12 +28,17 @@ const fakeIdempotency = vi.hoisted(() => ({
 const fakeTransaction = vi.hoisted(() => ({ withTransaction: vi.fn() }));
 const fakeCreditRepository = vi.hoisted(() => ({ lockUserCredit: vi.fn() }));
 const fakeCreditService = vi.hoisted(() => ({ recordPaymentInTransaction: vi.fn() }));
-const fakeBoothDetail = vi.hoisted(() => ({ findSummaryById: vi.fn() }));
+const fakeBoothDetail = vi.hoisted(() => ({
+  findSummaryById: vi.fn(),
+  findMenus: vi.fn(),
+}));
 const fakeBoothOperation = vi.hoisted(() => ({ findBoothOperation: vi.fn() }));
 const fakePayments = vi.hoisted(() => ({
   findQrCode: vi.fn(),
   isOldQrBlocked: vi.fn(),
-  findBoothMenus: vi.fn(),
+  findMenusForPayment: vi.fn(),
+  isDailyPaymentNoReset: vi.fn(),
+  readTransactionTime: vi.fn(),
   reservePaymentNo: vi.fn(),
   insertPayment: vi.fn(),
   insertPaymentItems: vi.fn(),
@@ -155,6 +161,19 @@ function paymentDetail(overrides: Partial<PaymentDetail> = {}): PaymentDetail {
   };
 }
 
+/** 트랜잭션에서 읽는 DB 시각 T (2026-10-23 12:12:45 KST) */
+const TRANSACTION_TIME = new Date('2026-10-23T03:12:45.000Z');
+
+/** `findMenusForPayment` 가 돌려주는 모양 (이 부스 메뉴 · 품절 · 삭제 표시 포함) */
+const PAYMENT_MENUS = menus.map((menu) => ({
+  id: menu.id,
+  boothId: 23,
+  name: menu.name,
+  price: menu.price,
+  onSale: menu.onSale,
+  deleted: false,
+}));
+
 /** 운영 중 부스 (00:00~23:59 라 테스트 실행 시각과 상관없어요) */
 function operation(overrides: Record<string, unknown> = {}) {
   return {
@@ -225,10 +244,13 @@ beforeEach(() => {
     balanceAfter: 7600,
   });
   fakeBoothDetail.findSummaryById.mockResolvedValue(boothSummary());
+  fakeBoothDetail.findMenus.mockResolvedValue(menus.filter((menu) => menu.onSale));
   fakeBoothOperation.findBoothOperation.mockResolvedValue(operation());
   fakePayments.findQrCode.mockResolvedValue({ boothId: 23, deactivatedAt: null });
   fakePayments.isOldQrBlocked.mockResolvedValue(true);
-  fakePayments.findBoothMenus.mockResolvedValue(menus);
+  fakePayments.findMenusForPayment.mockResolvedValue(PAYMENT_MENUS);
+  fakePayments.isDailyPaymentNoReset.mockResolvedValue(true);
+  fakePayments.readTransactionTime.mockResolvedValue(TRANSACTION_TIME);
   fakePayments.reservePaymentNo.mockResolvedValue(31);
   fakePayments.insertPayment.mockResolvedValue(5821);
   fakePayments.insertPaymentItems.mockResolvedValue(undefined);
@@ -256,9 +278,10 @@ describe('GET /pay/qr/{code}', () => {
     // src 를 보내지 않으면 인쇄 QR(print) 이에요.
     expect(body.source).toBe('print');
     expect(body.booth).toMatchObject({ id: 23, name: '2-3 타코야끼', status: 'open' });
-    expect(body.menus).toHaveLength(3);
-    // 품절 메뉴도 함께 보내서 앱이 품절 표시를 그릴 수 있게 해요.
-    expect(body.menus[2]).toMatchObject({ id: 304, onSale: false });
+    // 판매 중인 메뉴만 표시 순서대로 내려줘요. (품절 메뉴 304 는 빠져요)
+    expect(body.menus.map((menu) => menu.id)).toEqual([301, 302]);
+    expect(body.menus.every((menu) => menu.onSale)).toBe(true);
+    expect(fakeBoothDetail.findMenus).toHaveBeenCalledWith(23, true);
     expect(body.balance).toBe(12400);
   });
 
@@ -361,7 +384,7 @@ describe('GET /pay/qr/{code}', () => {
       pausedAt: '2026-10-23T03:05:00.000Z',
       booth: { id: 23, name: '2-3 타코야끼' },
     });
-    expect(fakePayments.findBoothMenus).not.toHaveBeenCalled();
+    expect(fakeBoothDetail.findMenus).not.toHaveBeenCalled();
   });
 
   it.each([['closed'], ['preparing']])(
@@ -492,7 +515,7 @@ describe('POST /payments', () => {
   });
 
   it('수량이 2 이상이면 SSE 요약에 × 수량을 붙인다', async () => {
-    fakePayments.findBoothMenus.mockResolvedValue(menus);
+    fakePayments.findMenusForPayment.mockResolvedValue(PAYMENT_MENUS);
     fakePayments.findPaymentDetail.mockResolvedValue(
       paymentDetail({
         total: 6000,
@@ -566,6 +589,137 @@ describe('POST /payments', () => {
       serverTotal: 4800,
       changedMenuIds: [],
     });
+  });
+
+  it('다른 부스의 메뉴 · 없는 메뉴 id 는 400 VALIDATION_FAILED (결제 · 원장 · 번호가 남지 않는다)', async () => {
+    // 302 는 다른 부스(99) 메뉴, 999 는 어디에도 없는 메뉴예요.
+    fakePayments.findMenusForPayment.mockResolvedValue([
+      ...PAYMENT_MENUS.filter((menu) => menu.id !== 302),
+      { id: 302, boothId: 99, name: '다른 부스 메뉴', price: 1800, onSale: true, deleted: false },
+    ]);
+
+    const res = await request(app)
+      .post('/payments')
+      .set(...(await authHeader()))
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(payBody());
+
+    expect(res.status).toBe(400);
+    expect(res.body).toMatchObject({
+      code: 'VALIDATION_FAILED',
+      fields: { items: expect.stringContaining('302') as string },
+    });
+    expect(fakePayments.reservePaymentNo).not.toHaveBeenCalled();
+    expect(fakePayments.insertPayment).not.toHaveBeenCalled();
+    expect(fakePayments.insertPaymentItems).not.toHaveBeenCalled();
+    expect(fakeCreditService.recordPaymentInTransaction).not.toHaveBeenCalled();
+    expect(fakeSse.sseHub.publish).not.toHaveBeenCalled();
+  });
+
+  it('이 부스에서 삭제된 메뉴면 409 MENU_CHANGED (serverTotal: null)', async () => {
+    fakePayments.findMenusForPayment.mockResolvedValue([
+      { id: 301, boothId: 23, name: '타코야끼 8알', price: 3000, onSale: true, deleted: true },
+    ]);
+
+    const res = await request(app)
+      .post('/payments')
+      .set(...(await authHeader()))
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(payBody({ items: [{ menuId: 301, quantity: 1 }], clientTotal: 3000 }));
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({
+      code: 'MENU_CHANGED',
+      serverTotal: null,
+      changedMenuIds: [301],
+    });
+    expect(fakePayments.insertPayment).not.toHaveBeenCalled();
+  });
+
+  it('커밋 뒤 스트림 발행이 실패해도 200 으로 영수증을 주고, 차감은 한 번만 된다', async () => {
+    const errorLog = vi.spyOn(logger, 'error');
+    fakeSse.sseHub.publish.mockImplementation(() => {
+      throw new Error('결제 스트림 장애');
+    });
+
+    const body = payBody();
+    const first = await request(app)
+      .post('/payments')
+      .set(...(await authHeader()))
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(body);
+
+    expect(first.status).toBe(200);
+    expect(bodyOf<PaymentDetail>(first)).toMatchObject({ id: 5821, total: 4800 });
+    expect(fakePayments.insertPayment).toHaveBeenCalledTimes(1);
+    expect(fakeCreditService.recordPaymentInTransaction).toHaveBeenCalledTimes(1);
+    // 발행 실패는 로그에 남겨요. (응답은 200 그대로)
+    expect(errorLog).toHaveBeenCalled();
+
+    // 같은 키로 다시 와도 같은 결제를 돌려주고, 차감도 늘지 않아요.
+    fakePayments.findPaymentByKey.mockResolvedValue({
+      id: 5821,
+      requestHash: requestHashOf('POST', '/payments', body),
+    });
+
+    const again = await request(app)
+      .post('/payments')
+      .set(...(await authHeader()))
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(body);
+
+    expect(again.status).toBe(200);
+    expect(bodyOf<PaymentDetail>(again)).toMatchObject({ id: 5821 });
+    expect(fakePayments.insertPayment).toHaveBeenCalledTimes(1);
+    expect(fakeCreditService.recordPaymentInTransaction).toHaveBeenCalledTimes(1);
+
+    errorLog.mockRestore();
+  });
+
+  it('결제 시각과 결제일을 트랜잭션에서 읽은 DB 시각 T 하나로 정한다', async () => {
+    // 한국 시간 2026-10-24 00:30 (자정을 넘긴 시각)
+    const afterMidnight = new Date('2026-10-23T15:30:00.000Z');
+    fakePayments.readTransactionTime.mockResolvedValue(afterMidnight);
+
+    await request(app)
+      .post('/payments')
+      .set(...(await authHeader()))
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(payBody())
+      .expect(200);
+
+    // 앱이 보낸 시각이 아니라 T 의 한국 날짜(10-24)로 결제일 · 결제 번호 날짜를 정해요.
+    expect(fakePayments.reservePaymentNo).toHaveBeenCalledWith(
+      expect.anything(),
+      23,
+      '2026-10-24',
+      true,
+    );
+    expect(fakePayments.insertPayment).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        businessDate: '2026-10-24',
+        paidAt: afterMidnight,
+      }),
+    );
+  });
+
+  it('설정 daily_payment_no_reset 이 꺼져 있으면 번호를 이어 세도록 넘긴다', async () => {
+    fakePayments.isDailyPaymentNoReset.mockResolvedValue(false);
+
+    await request(app)
+      .post('/payments')
+      .set(...(await authHeader()))
+      .set('Idempotency-Key', IDEMPOTENCY_KEY)
+      .send(payBody())
+      .expect(200);
+
+    expect(fakePayments.reservePaymentNo).toHaveBeenCalledWith(
+      expect.anything(),
+      23,
+      '2026-10-23',
+      false,
+    );
   });
 
   it('없는 QR 이면 404 NOT_FOUND', async () => {

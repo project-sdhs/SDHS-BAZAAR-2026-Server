@@ -142,18 +142,20 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 앱 로그인(`Authorization: Bearer <accessToken>`)이 필요해요. 앱이 공개되지 않았으면 `503` `APP_NOT_OPEN`.
 
 - `GET /pay/qr/{code}?src=` — QR 로 결제 화면 정보를 읽어요. 응답은 `{ code, source, booth, menus, balance }` 예요.
-  - `booth` 는 `GET /booths` 의 한 줄과 같은 모양(부스 요약)이고, `menus` 는 표시 순서대로 품절(`onSale: false`) 메뉴까지 넣어요.
+  - `booth` 는 `GET /booths` 의 한 줄과 같은 모양(부스 요약)이고, `menus` 는 **판매 중인 메뉴만** 표시 순서대로 넣어요. 품절 · 삭제된 메뉴는 빠지고, 결제할 때 다시 확인해 `409` `MENU_CHANGED` 로 알려 줘요.
   - `source` 는 인쇄 QR 이면 `print`, 메뉴판 QR 이면 `board` 예요. 쿼리 `src` 가 없으면 `print`, 모르는 값이면 `400` (`fields.src`).
   - 없는 · 삭제된 QR · 숨김 부스는 `404` `QR_INVALID`, 재발급 전 QR 은 `409` `QR_INVALID` 예요. (설정 `block_old_qr` 이 꺼져 있으면 지난 QR 도 열어 줘요)
   - 주문 일시 정지면 `409` `ORDERING_PAUSED` (`pausedAt` · `booth`), 준비 중 · 운영 시간 밖 · 마감이면 `409` `BOOTH_CLOSED` 예요.
 - `POST /payments` — QR 결제. 본문은 `{ "qrCode": "K7Q2M9X4TB", "source": "print", "items": [{ "menuId": 301, "quantity": 1 }], "clientTotal": 4800 }` 이고 `Idempotency-Key`(UUID v4) 헤더가 꼭 필요해요.
   - 응답은 `{ id, no, booth: { id, name }, total, balanceBefore, balanceAfter, items: [{ menuId, name, unitPrice, quantity, amount }], paidAt }` 이고, 결제 · 결제 메뉴 · 원장 · 잔액이 **한 트랜잭션으로 커밋된 뒤에** `200` 으로 보내요.
-  - 서버가 메뉴 가격으로 다시 계산해요. 사라졌거나 품절된 메뉴가 있으면 `409` `MENU_CHANGED` (`serverTotal: null` · `changedMenuIds`), 앱이 보여 준 합계(`clientTotal`)와 다르면 `409` `MENU_CHANGED` (`serverTotal` · `changedMenuIds`) 예요. 앱은 메뉴 단가를 보내지 않아서, 합계만 다를 때 `changedMenuIds` 는 빈 목록이에요.
+  - 서버가 메뉴 가격으로 다시 계산해요. 이 부스 메뉴가 품절 · 삭제됐으면 `409` `MENU_CHANGED` (`serverTotal: null` · `changedMenuIds`), 앱이 보여 준 합계(`clientTotal`)와 다르면 `409` `MENU_CHANGED` (`serverTotal` · `changedMenuIds`) 예요. 앱은 메뉴 단가를 보내지 않아서, 합계만 다를 때 `changedMenuIds` 는 빈 목록이에요.
+  - **다른 부스의 메뉴 id · 없는 메뉴 id** 는 QR 을 다시 읽어도 풀리지 않는 잘못된 요청이라 `400` `VALIDATION_FAILED` (`fields.items`) 예요. 결제 · 원장 · 결제 번호가 하나도 남지 않아요.
   - 잔액이 모자라면 `409` `INSUFFICIENT_CREDIT` (`balance` · `total` · `shortfall`) 이고 결제 행도 남기지 않아요.
-  - 결제 번호(`no`)는 부스별 · 한국 날짜(`business_date`) 기준 1부터 올라가요. 같은 부스의 결제가 겹쳐도 부스 행 잠금으로 줄을 서서 번호가 겹치지 않아요.
+  - 결제 번호(`no`)는 부스별 · 한국 날짜(`business_date`) 기준으로 올라가요. 그날 첫 번호는 설정 `daily_payment_no_reset` 이 켜져 있으면 `1`, 꺼져 있으면 직전 날짜 마지막 번호 + 1 이에요. (ERD 규칙 12) 같은 부스의 결제가 겹쳐도 부스 행 잠금으로 줄을 서서 번호가 겹치지 않고, 날짜가 바뀌는 첫 결제가 동시에 와도 그날 카운터는 하나예요.
+  - 결제 시각(`paidAt`)과 결제일(`business_date`)은 트랜잭션에서 읽은 **DB 시각 T 하나**에서 나와요. (ERD 규칙 6) 앱이 보낸 시각을 쓰지 않아서, 자정 직전에 들어온 요청이 잠금을 기다렸다 자정 뒤에 저장되더라도 `paidAt` 의 한국 날짜와 결제일 · 결제 번호 날짜가 함께 넘어가요.
   - 결제 메뉴에는 결제 당시 이름 · 단가를 복사해 둬요. (`payment_items.menu_name` · `unit_price`)
   - 같은 `Idempotency-Key` 로 다시 오면 DB 에 남은 결제를 그대로 `200` 으로 돌려줘요. 다른 본문이면 `422` `VALIDATION_FAILED` 예요. (Redis 응답이 사라져도 결제가 두 번 되지 않아요 — 공통 규칙 11)
-  - 결제가 끝나면 부스 결제 스트림(`booth:{부스 id}:payments`)에 `payment.created` 로 알려요. (`data` 는 SRV-30 오늘 결제 목록 한 건과 같은 모양, 결제자 이름은 `이*원` 처럼 가려요)
+  - 결제가 끝나면 부스 결제 스트림(`booth:{부스 id}:payments`)에 `payment.created` 로 알려요. (`data` 는 SRV-30 오늘 결제 목록 한 건과 같은 모양, 결제자 이름은 `이*원` 처럼 가려요) 스트림 발행이 실패해도 결제는 이미 커밋됐으므로 `200` 과 영수증을 그대로 주고, 실패는 로그에 남겨요. 화면은 정해진 시간에 오늘 결제 목록 API 로 다시 맞춰요.
 - `GET /payments/{id}` — 내 결제 상세예요. 결제 영수증에 `status`(`completed` · `refunded`) · `source` · `refundedAt` 이 더 붙어요. 다른 사람 결제 · 없는 결제는 `404` `NOT_FOUND` 예요.
 
 ### 이미지 정적 서빙

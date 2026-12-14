@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closePool, getPool } from '../../src/db/pool.js';
 import { HttpError } from '../../src/utils/http-error.js';
 import { requestHashOf } from '../../src/middlewares/idempotency.js';
+import { getSeoulDate } from '../../src/services/bazaar-operation.service.js';
 import { createPayment, getPayment, getQrPayInfo } from '../../src/services/payment.service.js';
 
 /**
@@ -20,6 +21,7 @@ const created = {
 };
 
 let originalBlockOldQr = 1;
+let originalDailyPaymentNoReset = 1;
 
 const BODY_HASH = (body: unknown) => requestHashOf('POST', '/payments', body);
 
@@ -155,6 +157,29 @@ async function ledgerOf(userId: number): Promise<LedgerRow[]> {
   return rows;
 }
 
+interface CounterRow extends RowDataPacket {
+  id: number;
+  business_date: string;
+  last_no: number;
+}
+
+/** 부스의 일일 결제 번호 카운터 (삭제되지 않은 것만) */
+async function countersOf(boothId: number): Promise<CounterRow[]> {
+  const [rows] = await getPool().execute<CounterRow[]>(
+    `SELECT id, DATE_FORMAT(business_date, '%Y-%m-%d') AS business_date, last_no
+     FROM booth_daily_payment_counters
+     WHERE booth_id = ? AND deleted_at IS NULL
+     ORDER BY business_date`,
+    [boothId],
+  );
+  return rows;
+}
+
+/** 한국 날짜 (daysAgo 만큼 전 날) */
+function seoulDate(daysAgo = 0): string {
+  return getSeoulDate(new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000));
+}
+
 async function expectHttpError(promise: Promise<unknown>): Promise<HttpError> {
   try {
     await promise;
@@ -169,11 +194,21 @@ async function expectHttpError(promise: Promise<unknown>): Promise<HttpError> {
 }
 
 beforeAll(async () => {
-  const [rows] = await getPool().query<(RowDataPacket & { block_old_qr: number })[]>(
-    'SELECT block_old_qr FROM bazaar_settings WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 1',
+  const [rows] = await getPool().query<
+    (RowDataPacket & { block_old_qr: number; daily_payment_no_reset: number })[]
+  >(
+    `SELECT block_old_qr, daily_payment_no_reset
+     FROM bazaar_settings
+     WHERE deleted_at IS NULL
+     ORDER BY id DESC
+     LIMIT 1`,
   );
   originalBlockOldQr = rows[0]?.block_old_qr ?? 1;
+  originalDailyPaymentNoReset = rows[0]?.daily_payment_no_reset ?? 1;
   await getPool().query('UPDATE bazaar_settings SET block_old_qr = TRUE WHERE deleted_at IS NULL');
+  await getPool().query(
+    'UPDATE bazaar_settings SET daily_payment_no_reset = TRUE WHERE deleted_at IS NULL',
+  );
 });
 
 afterAll(async () => {
@@ -197,6 +232,10 @@ afterAll(async () => {
   await getPool().query('UPDATE bazaar_settings SET block_old_qr = ? WHERE deleted_at IS NULL', [
     originalBlockOldQr,
   ]);
+  await getPool().query(
+    'UPDATE bazaar_settings SET daily_payment_no_reset = ? WHERE deleted_at IS NULL',
+    [originalDailyPaymentNoReset],
+  );
 
   await closePool();
 });
@@ -492,6 +531,8 @@ describe('QR 결제 (DB)', () => {
     expect(error.code).toBe('MENU_CHANGED');
     expect(error.extra).toEqual({ serverTotal: null, changedMenuIds: [menuId] });
     expect(await paymentsOf(userId)).toHaveLength(0);
+    expect(await ledgerOf(userId)).toHaveLength(0);
+    expect(await countersOf(boothId)).toHaveLength(0);
   });
 
   it('앱이 보여 준 합계가 다르면 409 MENU_CHANGED (serverTotal)', async () => {
@@ -600,12 +641,18 @@ describe('QR 결제 (DB)', () => {
     expect(paused.extra).toMatchObject({ booth: { id: pausedBooth } });
   });
 
-  it('QR 조회는 부스 요약 · 품절 포함 메뉴 · 내 잔액을 돌려준다', async () => {
+  it('QR 조회는 판매 중인 메뉴만 표시 순서대로 · 내 잔액을 돌려준다', async () => {
     const userId = await createUser(7300, '김서연');
     const boothId = await createBooth();
     const code = await createQr(boothId);
     await createMenu(boothId, 3000, { name: '타코야끼 8알', sortOrder: 1 });
     await createMenu(boothId, 2000, { name: '라무네', sortOrder: 2, onSale: false });
+    await createMenu(boothId, 1200, { name: '제로콜라', sortOrder: 3 });
+    // 지운 메뉴도 빠져야 해요.
+    const removed = await createMenu(boothId, 900, { name: '지난 메뉴', sortOrder: 4 });
+    await getPool().execute('UPDATE menus SET deleted_at = CURRENT_TIMESTAMP(3) WHERE id = ?', [
+      removed,
+    ]);
 
     const info = await getQrPayInfo(code, 'board', await balanceOf(userId));
 
@@ -615,8 +662,202 @@ describe('QR 결제 (DB)', () => {
       booth: { id: boothId, status: 'open' },
       balance: 7300,
     });
-    expect(info.menus).toHaveLength(2);
-    expect(info.menus[1]).toMatchObject({ name: '라무네', onSale: false });
+    // 품절(라무네)은 빠지고, 남은 메뉴는 표시 순서 그대로예요.
+    expect(info.menus.map((menu) => menu.name)).toEqual(['타코야끼 8알', '제로콜라']);
+    expect(info.menus.every((menu) => menu.onSale)).toBe(true);
+  });
+
+  it('다른 부스 메뉴 id 로 결제하면 400 이고 결제 · 원장 · 번호가 남지 않는다', async () => {
+    const userId = await createUser(10_000);
+    const boothId = await createBooth();
+    const code = await createQr(boothId);
+    const ownMenu = await createMenu(boothId, 1000);
+
+    const otherBooth = await createBooth();
+    const otherMenu = await createMenu(otherBooth, 3800);
+
+    const body = {
+      qrCode: code,
+      source: 'print' as const,
+      items: [{ menuId: otherMenu, quantity: 1 }],
+      clientTotal: 3800,
+    };
+
+    const error = await expectHttpError(
+      createPayment({
+        userId,
+        buyerName: '이재원',
+        idempotencyKey: idempotencyKey(),
+        requestHash: BODY_HASH(body),
+        body,
+      }),
+    );
+
+    expect(error.status).toBe(400);
+    expect(error.code).toBe('VALIDATION_FAILED');
+    expect(await paymentsOf(userId)).toHaveLength(0);
+    expect(await ledgerOf(userId)).toHaveLength(0);
+    expect(await balanceOf(userId)).toBe(10_000);
+    expect(await countersOf(boothId)).toHaveLength(0);
+    expect(await countersOf(otherBooth)).toHaveLength(0);
+
+    // 이 부스 메뉴만 담으면 정상 결제돼요. (400 이 결제를 막아 두지 않는지)
+    const receipt = await createPayment({
+      userId,
+      buyerName: '이재원',
+      idempotencyKey: idempotencyKey(),
+      requestHash: BODY_HASH({
+        ...body,
+        items: [{ menuId: ownMenu, quantity: 1 }],
+        clientTotal: 1000,
+      }),
+      body: { ...body, items: [{ menuId: ownMenu, quantity: 1 }], clientTotal: 1000 },
+    });
+    expect(receipt.no).toBe(1);
+  });
+
+  it('daily_payment_no_reset 이 꺼져 있으면 다음 날 첫 번호가 직전 날짜 마지막 번호 + 1 이다', async () => {
+    await getPool().query(
+      'UPDATE bazaar_settings SET daily_payment_no_reset = FALSE WHERE deleted_at IS NULL',
+    );
+
+    try {
+      const userId = await createUser(10_000);
+      const boothId = await createBooth();
+      const code = await createQr(boothId);
+      const menuId = await createMenu(boothId, 1000);
+
+      // 어저께 결제 번호를 7까지 썼어요.
+      await insert('booth_daily_payment_counters', {
+        booth_id: boothId,
+        business_date: seoulDate(1),
+        last_no: 7,
+      });
+
+      const body = {
+        qrCode: code,
+        source: 'print' as const,
+        items: [{ menuId, quantity: 1 }],
+        clientTotal: 1000,
+      };
+
+      const receipt = await createPayment({
+        userId,
+        buyerName: '이재원',
+        idempotencyKey: idempotencyKey(),
+        requestHash: BODY_HASH(body),
+        body,
+      });
+
+      expect(receipt.no).toBe(8);
+
+      const counters = await countersOf(boothId);
+      expect(counters.map((counter) => counter.business_date)).toEqual([
+        seoulDate(1),
+        seoulDate(0),
+      ]);
+      expect(counters[1].last_no).toBe(8);
+    } finally {
+      await getPool().query(
+        'UPDATE bazaar_settings SET daily_payment_no_reset = TRUE WHERE deleted_at IS NULL',
+      );
+    }
+  });
+
+  it('다음 날 첫 결제 두 건이 동시에 와도 번호가 이어지고 그날 카운터는 하나다', async () => {
+    await getPool().query(
+      'UPDATE bazaar_settings SET daily_payment_no_reset = FALSE WHERE deleted_at IS NULL',
+    );
+
+    try {
+      const first = await createUser(10_000);
+      const second = await createUser(10_000);
+      const boothId = await createBooth();
+      const code = await createQr(boothId);
+      const menuId = await createMenu(boothId, 1000);
+
+      await insert('booth_daily_payment_counters', {
+        booth_id: boothId,
+        business_date: seoulDate(1),
+        last_no: 4,
+      });
+
+      const body = {
+        qrCode: code,
+        source: 'print' as const,
+        items: [{ menuId, quantity: 1 }],
+        clientTotal: 1000,
+      };
+
+      const [a, b] = await Promise.all([
+        createPayment({
+          userId: first,
+          buyerName: '이재원',
+          idempotencyKey: idempotencyKey(),
+          requestHash: BODY_HASH(body),
+          body,
+        }),
+        createPayment({
+          userId: second,
+          buyerName: '박도현',
+          idempotencyKey: idempotencyKey(),
+          requestHash: BODY_HASH(body),
+          body,
+        }),
+      ]);
+
+      expect([a.no, b.no].sort((x, y) => x - y)).toEqual([5, 6]);
+
+      const today = (await countersOf(boothId)).filter(
+        (counter) => counter.business_date === seoulDate(0),
+      );
+      expect(today).toHaveLength(1);
+      expect(today[0].last_no).toBe(6);
+    } finally {
+      await getPool().query(
+        'UPDATE bazaar_settings SET daily_payment_no_reset = TRUE WHERE deleted_at IS NULL',
+      );
+    }
+  });
+
+  it('결제 시각(paid_at)과 결제일(business_date)이 같은 DB 시각에서 나온다', async () => {
+    const userId = await createUser(10_000);
+    const boothId = await createBooth();
+    const code = await createQr(boothId);
+    const menuId = await createMenu(boothId, 1000);
+
+    const body = {
+      qrCode: code,
+      source: 'print' as const,
+      items: [{ menuId, quantity: 1 }],
+      clientTotal: 1000,
+    };
+
+    const receipt = await createPayment({
+      userId,
+      buyerName: '이재원',
+      idempotencyKey: idempotencyKey(),
+      requestHash: BODY_HASH(body),
+      body,
+    });
+
+    const [rows] = await getPool().execute<
+      (RowDataPacket & { paid_at: Date; business_date: string })[]
+    >(
+      `SELECT paid_at, DATE_FORMAT(business_date, '%Y-%m-%d') AS business_date
+       FROM payments
+       WHERE id = ?`,
+      [receipt.id],
+    );
+
+    const paidAt = rows[0].paid_at;
+
+    // 결제 시각은 실제 저장 시각이고, 그 시각의 한국 날짜가 결제일과 같아야 해요.
+    expect(Math.abs(Date.now() - paidAt.getTime())).toBeLessThan(5 * 60 * 1000);
+    expect(getSeoulDate(paidAt)).toBe(rows[0].business_date);
+
+    const counters = await countersOf(boothId);
+    expect(counters.map((counter) => counter.business_date)).toEqual([rows[0].business_date]);
   });
 
   it('남의 결제는 상세로 볼 수 없다 (404)', async () => {

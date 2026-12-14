@@ -95,7 +95,7 @@ export interface QrPayInfo {
   source: PaymentSource;
   /** 부스 요약 (`GET /booths` 의 한 줄과 같은 모양) */
   booth: BoothSummary;
-  /** 표시 순서대로. 품절 메뉴(`onSale: false`)도 넣어서 앱이 품절 표시를 그려요. */
+  /** 판매 중인 메뉴만 표시 순서대로. 품절 · 삭제된 메뉴는 결제할 때 409 `MENU_CHANGED` 로 알려 줘요. */
   menus: PayMenu[];
   /** 지금 내 크레딧 잔액 */
   balance: number;
