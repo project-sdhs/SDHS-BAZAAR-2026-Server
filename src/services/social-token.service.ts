@@ -41,9 +41,22 @@ export interface SocialTokenVerifierDeps {
   fetch?: FetchLike;
 }
 
+/**
+ * 한 번의 검증에만 적용할 조건. (SRV-33 백오피스 로그인의 audience 제한)
+ * 비우면 provider 별 기본 설정(config/social)을 그대로 써요.
+ */
+export interface SocialTokenVerifyOptions {
+  /**
+   * 허용할 audience 목록. 넘기면 기본 목록 대신 이 목록만 확인해요.
+   * 백오피스는 웹 클라이언트 토큰만 받아야 해서 GOOGLE_WEB_CLIENT_IDS 를 넘겨요.
+   */
+  audiences?: readonly string[];
+}
+
 export type SocialTokenVerifier = (
   provider: AuthProvider,
   token: string,
+  options?: SocialTokenVerifyOptions,
 ) => Promise<SocialIdentity>;
 
 function invalidToken(): UnauthorizedError {
@@ -80,14 +93,15 @@ async function verifyGoogle(
   token: string,
   jwks: JWTVerifyGetKey | undefined,
   keys: () => JWTVerifyGetKey,
+  audiences?: readonly string[],
 ): Promise<SocialIdentity> {
-  const clientIds = getProviderAudiences('google') ?? [];
+  const clientIds = audiences ?? getProviderAudiences('google') ?? [];
 
   let payload;
   try {
     ({ payload } = await jwtVerify(token, jwks ?? keys(), {
       issuer: GOOGLE_ISSUERS,
-      audience: clientIds,
+      audience: [...clientIds],
       algorithms: ['RS256'],
     }));
   } catch (error) {
@@ -268,10 +282,10 @@ export function createSocialTokenVerifier(deps: SocialTokenVerifierDeps = {}): S
     }));
   const doFetch: FetchLike = deps.fetch ?? ((url, init) => fetch(url, init));
 
-  return async (provider, token) => {
+  return async (provider, token, options) => {
     switch (provider) {
       case 'google':
-        return verifyGoogle(token, googleJwks, googleKeys);
+        return verifyGoogle(token, googleJwks, googleKeys, options?.audiences);
       case 'apple':
         return verifyApple(token, appleJwks, appleKeys);
       case 'kakao':

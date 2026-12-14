@@ -1,5 +1,8 @@
 import { Router } from 'express';
 
+import { adminAuthRouter } from './admin-auth.routes.js';
+import { adminCreditRouter } from './admin-credit.routes.js';
+import { adminMemberRouter } from './admin-member.routes.js';
 import { adminSettingsRouter } from './admin-settings.routes.js';
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
@@ -8,6 +11,7 @@ import { boothMapRouter } from './booth-map.routes.js';
 import { boothPopularRouter } from './booth-popular.routes.js';
 import { boothRouter } from './booth.routes.js';
 import { chargeRouter } from './charge.routes.js';
+import { classMemberRouter } from './class-member.routes.js';
 import { creditRouter } from './credit.routes.js';
 import { healthRouter } from './health.routes.js';
 import { publicSettingsRouter } from './public-settings.routes.js';
@@ -21,6 +25,13 @@ router.use('/auth', authRouter);
 router.use('/app-versions', appVersionRouter);
 router.use('/settings', publicSettingsRouter);
 router.use('/users', usersRouter);
+
+// 백오피스 인증 (SRV-33)
+// `/admin/auth/google` · `/admin/auth/logout` · `/admin/me` 는 앞에 `/admin` 이 붙어 있어서 루트에 붙여요.
+router.use(adminAuthRouter);
+
+// 반 인원 · 캐셔 지정 · 학생 확인 (SRV-29)
+router.use('/classes', classMemberRouter);
 
 // 부스 목록 · 추천 (SRV-21)
 router.use('/booths', boothRouter);
@@ -44,6 +55,13 @@ router.use('/booths', boothDetailRouter);
 router.use(chargeRouter);
 // 크레딧 잔액은 /me/credit, 거래 내역은 /transactions 라서 루트에 붙여요. (SRV-25)
 router.use(creditRouter);
+
+// 회원 · 학교 명부 (SRV-36)
+// `/admin/classes` · `/admin/members` 는 앞에 `/admin` 이 붙어 있어서 루트에 붙여요.
+router.use(adminMemberRouter);
+
+// 백오피스 크레딧 조정은 /admin/users/{userId}/credit-adjustments 라서 루트에 붙여요. (SRV-39)
+router.use(adminCreditRouter);
 
 // 설정 — 바자회 설정 · Google 그룹 연결 (SRV-42)
 router.use('/admin', adminSettingsRouter);

@@ -6,6 +6,8 @@ import { createSocialTokenVerifier } from '../src/services/social-token.service.
 import { InternalServerError, UnauthorizedError } from '../src/utils/http-error.js';
 
 const GOOGLE_CLIENT_ID = 'client-1.apps.googleusercontent.com';
+const WEB_CLIENT_ID = 'client-web.apps.googleusercontent.com';
+const ANDROID_CLIENT_ID = 'client-android.apps.googleusercontent.com';
 const APPLE_CLIENT_ID = 'com.sdhs.bazaar';
 const KAKAO_APP_ID = '1234567';
 
@@ -28,7 +30,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  vi.stubEnv('GOOGLE_CLIENT_IDS', GOOGLE_CLIENT_ID);
+  vi.stubEnv('GOOGLE_CLIENT_IDS', [GOOGLE_CLIENT_ID, ANDROID_CLIENT_ID].join(','));
   vi.stubEnv('APPLE_CLIENT_IDS', APPLE_CLIENT_ID);
   vi.stubEnv('KAKAO_APP_ID', KAKAO_APP_ID);
 });
@@ -105,6 +107,28 @@ describe('Google ID 토큰 확인', () => {
     );
 
     await expect(verifier()('google', token)).rejects.toBeInstanceOf(UnauthorizedError);
+  });
+
+  describe('호출마다 허용 audience 를 바꿀 때 (SRV-33 백오피스 로그인)', () => {
+    it('넘긴 audience 의 토큰만 통과한다', async () => {
+      const webToken = await signIdToken(
+        { sub: 'google-sub-1', email: 'admin@example.com' },
+        { issuer: 'https://accounts.google.com', audience: WEB_CLIENT_ID },
+      );
+      const androidToken = await signIdToken(
+        { sub: 'google-sub-1', email: 'admin@example.com' },
+        { issuer: 'https://accounts.google.com', audience: ANDROID_CLIENT_ID },
+      );
+
+      await expect(
+        verifier()('google', webToken, { audiences: [WEB_CLIENT_ID] }),
+      ).resolves.toMatchObject({ email: 'admin@example.com' });
+
+      // 기본 목록(GOOGLE_CLIENT_IDS)에는 Android 가 들어 있어도, 넘긴 목록에 없으면 401 이에요.
+      await expect(
+        verifier()('google', androidToken, { audiences: [WEB_CLIENT_ID] }),
+      ).rejects.toBeInstanceOf(UnauthorizedError);
+    });
   });
 
   it('만료된 토큰이면 401 UNAUTHORIZED', async () => {
