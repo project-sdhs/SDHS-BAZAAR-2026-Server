@@ -58,7 +58,7 @@ const paymentNumber = z
 const paymentsQuery = z.object({
   no: paymentNumber.optional(),
   cursor: paymentNumber.optional(),
-  limit: paymentNumber.pipe(z.number().max(100)).default(30),
+  limit: paymentNumber.pipe(z.number().max(100)).default(20),
 });
 
 const authenticate: RequestHandler = (req, res, next) => {

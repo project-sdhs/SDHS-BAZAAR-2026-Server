@@ -150,3 +150,14 @@ it('validates payment query fields and returns the cursor page', async () => {
   });
   expect(mocks.readPayments).toHaveBeenCalledExactlyOnceWith(23, { no: 2, cursor: 3, limit: 1 });
 });
+
+it('defaults the payment page size to 20 when limit is omitted', async () => {
+  mocks.readPayments.mockResolvedValue({ items: [], nextCursor: null });
+
+  const response = await request(app)
+    .get('/booths/23/payments')
+    .set('Authorization', `Bearer ${token}`);
+
+  expect(response.status).toBe(200);
+  expect(mocks.readPayments).toHaveBeenCalledExactlyOnceWith(23, { limit: 20 });
+});
