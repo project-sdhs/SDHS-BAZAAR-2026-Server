@@ -1,3 +1,4 @@
+import { requireAdminSession } from '../middlewares/admin-auth.js';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -15,6 +16,7 @@ import { openSseStream, sseHub } from '../middlewares/sse.js';
 import { IMAGE_MAX_BYTES, uploadedFile, uploadSingleFile } from '../middlewares/upload-file.js';
 import { validateRequest, type ValidatedRequestLocals } from '../middlewares/validate-request.js';
 import {
+  changeMenuList,
   changeOrdering,
   createMenu,
   readOps,
@@ -153,21 +155,6 @@ boothOpsRouter.patch<
   },
 );
 
-boothOpsRouter.post<ParamsDictionary, unknown, unknown, ParsedQs, OpsBodyLocals<typeof createBody>>(
-  '/:id/menus',
-  authenticate,
-  authorize(),
-  validateRequest({ body: createBody }),
-  requireAppOpen,
-  async (_req, res) => {
-    const boothId = res.locals.boothId;
-    const { body } = res.locals.validated;
-    const menu = await createMenu(boothId, body, res.locals.operator);
-    await publishMenu(boothId);
-    res.status(201).json(menu);
-  },
-);
-
 boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocals<typeof saleBody>>(
   '/:id/menus/:menuId/sale',
   authenticate,
@@ -190,59 +177,113 @@ boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocal
   },
 );
 
-boothOpsRouter.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocals<typeof editBody>>(
-  '/:id/menus/:menuId',
-  authenticate,
-  authorize(),
-  validateMenuId,
-  validateRequest({ body: editBody }),
-  requireAppOpen,
-  async (_req, res) => {
-    const boothId = res.locals.boothId;
-    const { body } = res.locals.validated;
-    const menu = await updateMenu(
-      boothId,
-      res.locals.menuId,
-      body,
-      res.locals.operator,
-      'menu.update',
-    );
-    await publishMenu(boothId);
-    res.json(menu);
-  },
-);
+export const adminMenuRouter = Router();
 
-boothOpsRouter.post(
-  '/:id/menus/:menuId/image',
-  authenticate,
-  authorize(),
-  validateMenuId,
-  requireAppOpen,
-  ...uploadSingleFile(IMAGE_MAX_BYTES),
-  async (req, res) => {
-    const boothId = res.locals.boothId as number;
-    const menuId = res.locals.menuId as number;
-    await requireBooth(boothId);
-    await requireMenu(boothId, menuId);
-    const uploadDir = req.app.locals.uploadDir as string;
-    const saved = await saveImage(uploadedFile(req).buffer, { uploadDir, folder: 'menus' });
-    const imageUrl = `/files/${saved.path}`;
-    try {
-      await updateMenu(
+function registerMenuRoutes(
+  router: Router,
+  session: RequestHandler[],
+  ...guards: RequestHandler[]
+) {
+  router.post<ParamsDictionary, unknown, unknown, ParsedQs, OpsBodyLocals<typeof createBody>>(
+    '/:id/menus',
+    ...session,
+    authorize(),
+    validateRequest({ body: createBody }),
+    ...guards,
+    async (_req, res) => {
+      const boothId = res.locals.boothId;
+      const { body } = res.locals.validated;
+      const menu = await createMenu(boothId, body, res.locals.operator);
+      await publishMenu(boothId);
+      res.status(201).json(menu);
+    },
+  );
+
+  router.patch<ParamsDictionary, unknown, unknown, ParsedQs, MenuBodyLocals<typeof editBody>>(
+    '/:id/menus/:menuId',
+    ...session,
+    authorize(),
+    validateMenuId,
+    validateRequest({ body: editBody }),
+    ...guards,
+    async (_req, res) => {
+      const boothId = res.locals.boothId;
+      const { body } = res.locals.validated;
+      const menu = await updateMenu(
         boothId,
-        menuId,
-        { imageUrl },
-        res.locals.operator as Operator,
-        'menu.image_update',
+        res.locals.menuId,
+        body,
+        res.locals.operator,
+        'menu.update',
       );
-    } catch (error) {
-      await rm(path.join(uploadDir, saved.path), { force: true }).catch(() => undefined);
-      throw error;
-    }
-    await publishMenu(boothId);
-    res.json({ imageUrl });
+      await publishMenu(boothId);
+      res.json(menu);
+    },
+  );
+
+  router.post(
+    '/:id/menus/:menuId/image',
+    ...session,
+    authorize(),
+    validateMenuId,
+    ...guards,
+    ...uploadSingleFile(IMAGE_MAX_BYTES),
+    async (req, res) => {
+      const boothId = res.locals.boothId as number;
+      const menuId = res.locals.menuId as number;
+      await requireBooth(boothId);
+      await requireMenu(boothId, menuId);
+      const uploadDir = req.app.locals.uploadDir as string;
+      const saved = await saveImage(uploadedFile(req).buffer, { uploadDir, folder: 'menus' });
+      const imageUrl = `/files/${saved.path}`;
+      try {
+        await updateMenu(
+          boothId,
+          menuId,
+          { imageUrl },
+          res.locals.operator as Operator,
+          'menu.image_update',
+        );
+      } catch (error) {
+        await rm(path.join(uploadDir, saved.path), { force: true }).catch(() => undefined);
+        throw error;
+      }
+      await publishMenu(boothId);
+      res.json({ imageUrl });
+    },
+  );
+}
+registerMenuRoutes(boothOpsRouter, [authenticate], requireAppOpen);
+adminMenuRouter.use('/:id/menus', requireAdminSession);
+registerMenuRoutes(adminMenuRouter, []);
+
+const orderBody = z.strictObject({
+  menuIds: z.array(z.number().int().positive()).refine((ids) => new Set(ids).size === ids.length),
+});
+
+adminMenuRouter.put<ParamsDictionary, unknown, unknown, ParsedQs, OpsBodyLocals<typeof orderBody>>(
+  '/:id/menus/order',
+  authorize(),
+  validateRequest({ body: orderBody }),
+  async (_req, res) => {
+    const { boothId, operator, validated } = res.locals;
+    const snapshot = await changeMenuList(boothId, { menuIds: validated.body.menuIds }, operator);
+    sseHub.publish(`board:${boothId}`, 'menu.updated', snapshot);
+    res.json({ items: snapshot.menus });
   },
 );
+adminMenuRouter.delete<
+  ParamsDictionary,
+  unknown,
+  unknown,
+  ParsedQs,
+  OpsLocals & { menuId: number }
+>('/:id/menus/:menuId', authorize(), validateMenuId, async (_req, res) => {
+  const { boothId, menuId, operator } = res.locals;
+  const snapshot = await changeMenuList(boothId, { deleteId: menuId }, operator);
+  sseHub.publish(`board:${boothId}`, 'menu.updated', snapshot);
+  res.json({ items: snapshot.menus });
+});
 
 boothOpsRouter.get<
   ParamsDictionary,
