@@ -4,6 +4,11 @@ import type { RequestHandler } from 'express';
 import { createApp } from '../src/app.js';
 
 const execute = vi.hoisted(() => vi.fn());
+vi.mock('../src/db/pool.js', () => ({
+  getPool: () => ({
+    execute: vi.fn().mockResolvedValue([[{ min_price: null, menu_count: 0, id: null }]]),
+  }),
+}));
 vi.mock('../src/db/transaction.js', () => ({
   withTransaction: (run: (db: { execute: typeof execute }) => unknown) => run({ execute }),
 }));
@@ -106,4 +111,54 @@ it('rejects missing menus', async () => {
     .delete(url + '/99')
     .set('Cookie', cookie)
     .expect(404);
+});
+
+it.each(['', '   ', null])('creates a menu with a null description for %j', async (description) => {
+  execute
+    .mockResolvedValueOnce([[{ next_order: 3 }]])
+    .mockResolvedValueOnce([{ insertId: 3 }])
+    .mockResolvedValueOnce([[row(3, 3)]]);
+
+  const response = await request(app)
+    .post(url)
+    .set('Cookie', cookie)
+    .send({ name: '메뉴', price: 100, description })
+    .expect(201);
+
+  expect(execute).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO menus'), [
+    23,
+    '메뉴',
+    null,
+    100,
+    true,
+    3,
+  ]);
+  expect(response.body).toMatchObject({ description: null });
+});
+
+it.each([
+  [{ description: '' }, null],
+  [{ description: '   ' }, null],
+  [{ description: null }, null],
+  [{ price: 100 }, '기존 설명'],
+] as const)('updates the description according to %j', async (body, description) => {
+  execute.mockResolvedValueOnce([[{ ...row(1, 1), description: '기존 설명' }]]);
+
+  const response = await request(app)
+    .patch(url + '/1')
+    .set('Cookie', cookie)
+    .send(body)
+    .expect(200);
+
+  expect(execute).toHaveBeenCalledWith(expect.stringContaining('UPDATE menus'), [
+    '메뉴',
+    description,
+    100,
+    true,
+    1,
+    null,
+    1,
+    23,
+  ]);
+  expect(response.body).toMatchObject({ description });
 });

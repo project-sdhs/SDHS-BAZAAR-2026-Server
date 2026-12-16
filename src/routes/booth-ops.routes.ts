@@ -39,7 +39,12 @@ type MenuBodyLocals<Schema extends z.ZodType> = OpsBodyLocals<Schema> & { menuId
 
 const menuFields = z.strictObject({
   name: z.string().trim().min(1).max(30),
-  description: z.string().trim().max(40).nullable(),
+  description: z
+    .string()
+    .trim()
+    .max(40)
+    .nullable()
+    .transform((value) => (value === '' ? null : value)),
   price: z.number().int().min(1).max(100_000),
   onSale: z.boolean(),
 });
