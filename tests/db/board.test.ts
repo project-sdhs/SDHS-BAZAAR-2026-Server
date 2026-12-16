@@ -207,21 +207,85 @@ describe('board.repository · board.service (실제 DB)', () => {
     expect(await findBoothSummary(999_999_999, NOON)).toBeNull();
   });
 
-  it('메뉴판 정보: 판매 중지 메뉴도 보내고, 지금 쓰는 QR 과 오늘 인기 메뉴를 함께 돌려준다', async () => {
-    const me = await getBoardMe(boothId, NOON);
+  it('메뉴판 정보: 판매 중지 메뉴 · 운영 상태 · 지금 쓰는 QR · 오늘 인기 메뉴 id 를 함께 돌려준다', async () => {
+    const me = await getBoardMe(boothId, {
+      now: NOON,
+      requestOrigin: 'https://bazaar.sdh.hs.kr',
+    });
 
     expect(me.booth.id).toBe(boothId);
     expect(me.menus.map((item) => [item.id, item.onSale])).toEqual([
       [menuId, true],
       [otherMenuId, false],
     ]);
-    // 무효화된 이전 QR 이 아니라 지금 쓰는 QR 이에요.
-    expect(me.qr).toEqual({ code: 'K7Q2M9X4TB', value: 'K7Q2M9X4TB' });
-    // 오늘 완료 결제만 세요. (환불 · 어제 · 지운 결제 제외)
-    expect(me.popularMenus).toEqual([
-      { id: menuId, name: '타코야끼 8알', price: 3000, imageUrl: null, soldCount: 3 },
-      { id: otherMenuId, name: '타코야끼 4알', price: 1800, imageUrl: null, soldCount: 1 },
+
+    // 운영 상태 (SRV-13) — 정지하지 않았고, 마감은 오늘(한국 날짜) 15:00 이에요.
+    expect(me.orderingPaused).toBe(false);
+    expect(me.pausedAt).toBeNull();
+    expect(me.closesAt).toBe(`${BUSINESS_DATE}T15:00:00+09:00`);
+
+    // 무효화된 이전 QR 이 아니라 지금 쓰는 QR 로 만든 주문 QR 값이에요. (src=board)
+    expect(me.orderQrValue).toBe('https://bazaar.sdh.hs.kr/q/K7Q2M9X4TB?src=board');
+
+    // 오늘 완료 결제만 세요. (환불 · 어제 · 지운 결제 제외) 8알 3개 > 4알 1개
+    expect(me.popularMenuIds).toEqual([menuId, otherMenuId]);
+  });
+
+  it('주문을 정지한 부스는 orderingPaused 와 pausedAt 을 돌려준다', async () => {
+    const pausedAt = new Date('2026-12-07T03:10:00.000Z');
+    await connection.query('UPDATE booths SET ordering_paused = TRUE, paused_at = ? WHERE id = ?', [
+      pausedAt,
+      boothId,
     ]);
+
+    const me = await getBoardMe(boothId, { now: NOON, requestOrigin: 'https://bazaar.sdh.hs.kr' });
+
+    expect(me.orderingPaused).toBe(true);
+    expect(me.pausedAt).toBe(pausedAt.toISOString());
+  });
+
+  it('인기 메뉴 id 는 상위 2개까지만 내려준다', async () => {
+    // 세 번째 메뉴를 더 팔아 3개를 만든 뒤에도 2개만 나오는지 봐요.
+    const [user] = await connection.query<IdRow[]>('SELECT id FROM users ORDER BY id LIMIT 1');
+    const thirdMenuId = await connection.query<ResultSetHeader>(
+      'INSERT INTO menus (booth_id, name, price, on_sale, sort_order) VALUES (?, ?, 2500, TRUE, 3)',
+      [boothId, '타코야끼 12알'],
+    );
+    const thirdMenu = thirdMenuId[0].insertId;
+    const [payment] = await connection.query<ResultSetHeader>(
+      `INSERT INTO payments
+         (user_id, booth_id, payment_no, total_amount, business_date, idempotency_key, request_hash, status)
+       VALUES (?, ?, 900, 2500, ?, ?, ?, 'completed')`,
+      [
+        user[0].id,
+        boothId,
+        BUSINESS_DATE,
+        unique('k').padEnd(36, '0').slice(0, 36),
+        'b'.repeat(64),
+      ],
+    );
+    await connection.query(
+      `INSERT INTO payment_items
+         (payment_id, menu_id, line_no, menu_name, unit_price, quantity, amount)
+       VALUES (?, ?, 1, '타코야끼 12알', 2500, 5, 12500)`,
+      [payment.insertId, thirdMenu],
+    );
+
+    const me = await getBoardMe(boothId, { now: NOON, requestOrigin: 'https://bazaar.sdh.hs.kr' });
+
+    expect(me.popularMenuIds).toHaveLength(2);
+    expect(me.popularMenuIds).toEqual([thirdMenu, menuId]);
+  });
+
+  it('발급된 QR 이 없으면 orderQrValue 는 null 이다', async () => {
+    await connection.query('UPDATE booth_qr_codes SET deactivated_at = ? WHERE booth_id = ?', [
+      new Date(),
+      boothId,
+    ]);
+
+    const me = await getBoardMe(boothId, { now: NOON, requestOrigin: 'https://bazaar.sdh.hs.kr' });
+
+    expect(me.orderQrValue).toBeNull();
   });
 
   it('연결한 부스가 지워지면 404 NOT_FOUND', async () => {
@@ -229,7 +293,9 @@ describe('board.repository · board.service (실제 DB)', () => {
       boothId,
     ]);
 
-    await expect(getBoardMe(boothId, NOON)).rejects.toMatchObject({
+    await expect(
+      getBoardMe(boothId, { now: NOON, requestOrigin: 'https://bazaar.sdh.hs.kr' }),
+    ).rejects.toMatchObject({
       status: 404,
       code: 'NOT_FOUND',
     });

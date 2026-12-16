@@ -46,35 +46,52 @@ export interface BoardConnectResult {
   boothId: number;
 }
 
-/** 메뉴판에 띄우는 주문 QR. 발급된 QR 이 없으면 null 이에요. */
-export interface BoardQr {
-  /** `booth_qr_codes.code` (영문 + 숫자 10자리) */
-  code: string;
-  /** QR 에 담는 값. 앱은 이 값으로 `GET /pay/qr/{code}` 를 불러요. */
-  value: string;
-}
-
-/** 오늘 그 부스에서 가장 많이 팔린 메뉴 (인기 메뉴) */
-export interface BoardPopularMenu {
-  id: number;
-  name: string;
-  /** 지금 메뉴 가격 (결제 당시 단가가 아니라 지금 값) */
-  price: number;
-  imageUrl: string | null;
-  /** 오늘 완료된 결제에서 팔린 수량 합계 */
-  soldCount: number;
-}
-
-/** GET /boards/me 응답 */
+/**
+ * GET /boards/me 응답 (API 문서의 `BoardMe`).
+ *
+ * 모든 필드가 필수예요. 메뉴판이 주문 정지 · 오늘 마감을 표시하고 QR 을 띄울 수 있게
+ * 운영 상태(`orderingPaused` · `pausedAt` · `closesAt`)와 인기 메뉴 id · 주문 QR 값을 함께 보내요.
+ */
 export interface BoardMe {
   booth: BoothSummary;
   menus: BoothMenu[];
-  qr: BoardQr | null;
-  popularMenus: BoardPopularMenu[];
+  /** 주문을 잠시 멈춘 상태인지. 부스 운영(SRV-30)의 주문 정지와 같은 값이에요. */
+  orderingPaused: boolean;
+  /** 주문 정지를 누른 시각 (ISO 8601). 정지 중이 아니면 null 이에요. */
+  pausedAt: string | null;
+  /** 오늘(Asia/Seoul) 마감 시각 (ISO 8601, `+09:00`). 오늘 날짜에 부스의 마감 시각을 붙인 값이에요. */
+  closesAt: string;
+  /** 오늘(Asia/Seoul) 완료 결제에서 가장 많이 팔린 메뉴 id — 최대 2개. 결제가 없으면 빈 배열이에요. */
+  popularMenuIds: number[];
+  /** 메뉴판에 띄우는 주문 QR 값 (`<웹 주소>/q/{코드}?src=board`). 발급된 QR 이 없으면 null 이에요. */
+  orderQrValue: string | null;
 }
 
-/** 메뉴판에 보여 주는 인기 메뉴 개수 */
-export const BOARD_POPULAR_MENU_LIMIT = 3;
+/** 메뉴판에 내려주는 인기 메뉴 id 개수 (API 문서 `BoardMe.popularMenuIds` 최대 2개) */
+export const BOARD_POPULAR_MENU_LIMIT = 2;
+
+/**
+ * 주문 QR 값.
+ *
+ * 앱(`QrPayload`)은 주소에서 마지막 두 칸이 `q` · 코드인지 보고, `src` 로 출처를 읽어요.
+ * 그래서 메뉴판 주문 QR 값은 `<웹 주소>/q/{코드}?src=board` 예요.
+ * `orderQrOrigin` 은 .env 의 `ORDER_QR_WEB_ORIGIN`(배포한 웹 주소)이고, 끝의 `/` 는 있어도 없어도 돼요.
+ */
+export function boardOrderQrValue(orderQrOrigin: string, code: string): string {
+  return `${orderQrOrigin.replace(/\/+$/, '')}/q/${code}?src=board`;
+}
+
+/**
+ * 오늘 마감 시각 (`closesAt`).
+ *
+ * 한국 날짜(`YYYY-MM-DD`)에 부스 마감 시각(`HH:mm:ss`, `booths.close_time`)을 붙여 `+09:00` 오프셋을 붙여요.
+ * 예: `('2026-12-07', '15:00:00')` → `'2026-12-07T15:00:00+09:00'`
+ */
+export function boardClosesAt(seoulDate: string, closeTime: string): string {
+  const [hour = '00', minute = '00', second = '00'] = closeTime.split(':');
+
+  return `${seoulDate}T${hour}:${minute}:${second}+09:00`;
+}
 
 /**
  * 메뉴판 실시간 스트림 채널 (SRV-17 채널 규칙 `board:{부스 id}`).

@@ -16,9 +16,10 @@ import { hashBoardToken } from '../src/services/board-device.service.js';
 const fakeBoard = vi.hoisted(() => ({
   findBoothIdByCode: vi.fn(),
   findBoothSummary: vi.fn(),
-  findActiveQr: vi.fn(),
-  findPopularMenus: vi.fn(),
+  findActiveQrCode: vi.fn(),
+  findPopularMenuIds: vi.fn(),
 }));
+const fakeBoothOperation = vi.hoisted(() => ({ findBoothOperation: vi.fn() }));
 const fakeBoardDevice = vi.hoisted(() => ({
   findByTokenHash: vi.fn(),
   touchLastSeen: vi.fn(),
@@ -32,6 +33,7 @@ const fakeTransaction = vi.hoisted(() => ({ withTransaction: vi.fn() }));
 vi.mock('../src/repositories/board.repository.js', () => fakeBoard);
 vi.mock('../src/repositories/board-device.repository.js', () => fakeBoardDevice);
 vi.mock('../src/repositories/booth-detail.repository.js', () => fakeBoothDetail);
+vi.mock('../src/repositories/booth-operation.repository.js', () => fakeBoothOperation);
 vi.mock('../src/db/transaction.js', () => fakeTransaction);
 vi.mock('../src/db/rate-limit.js', () => ({ checkRateLimit: vi.fn() }));
 
@@ -190,16 +192,33 @@ describe('POST /boards/connect — 메뉴판 기기 연결', () => {
 });
 
 describe('GET /boards/me — 메뉴판 정보', () => {
+  /** 부스 운영 상태 (SRV-13) — 정지 · 마감 시각은 이 값에서 가져와요. */
+  function boothOperation(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 23,
+      name: '2-3 타코야끼',
+      manualStatus: 'open',
+      orderingPaused: false,
+      pausedAt: null,
+      openTime: '10:00:00',
+      closeTime: '15:00:00',
+      ...overrides,
+    };
+  }
+
   beforeEach(() => {
     vi.resetAllMocks();
 
     fakeBoardDevice.findByTokenHash.mockResolvedValue({ id: 8, boothId: 23, revokedAt: null });
     fakeBoard.findBoothSummary.mockResolvedValue(boothSummary());
     fakeBoothDetail.findMenus.mockResolvedValue([menu(), menu({ id: 302, name: '타코야끼 4알' })]);
-    fakeBoard.findActiveQr.mockResolvedValue({ code: 'K7Q2M9X4TB', value: 'K7Q2M9X4TB' });
-    fakeBoard.findPopularMenus.mockResolvedValue([
-      { id: 301, name: '타코야끼 8알', price: 3000, imageUrl: null, soldCount: 12 },
-    ]);
+    fakeBoothOperation.findBoothOperation.mockResolvedValue(boothOperation());
+    fakeBoard.findActiveQrCode.mockResolvedValue('K7Q2M9X4TB');
+    fakeBoard.findPopularMenuIds.mockResolvedValue([301, 302]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
   it('기기 토큰이 없으면 401 UNAUTHORIZED', async () => {
@@ -224,7 +243,9 @@ describe('GET /boards/me — 메뉴판 정보', () => {
     expect(fakeBoard.findBoothSummary).not.toHaveBeenCalled();
   });
 
-  it('부스 · 메뉴 · 주문 QR · 인기 메뉴를 한 번에 돌려준다', async () => {
+  it('부스 · 메뉴 · 운영 상태 · 인기 메뉴 id · 주문 QR 값을 한 번에 돌려준다', async () => {
+    vi.stubEnv('ORDER_QR_WEB_ORIGIN', 'https://bazaar.sdh.hs.kr');
+
     const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
 
     expect(res.status).toBe(200);
@@ -243,29 +264,77 @@ describe('GET /boards/me — 메뉴판 정보', () => {
     });
     expect(me.menus).toHaveLength(2);
     expect(me.menus[1]).toMatchObject({ id: 302, name: '타코야끼 4알' });
-    expect(me.qr).toEqual({ code: 'K7Q2M9X4TB', value: 'K7Q2M9X4TB' });
-    expect(me.popularMenus).toEqual([
-      { id: 301, name: '타코야끼 8알', price: 3000, imageUrl: null, soldCount: 12 },
-    ]);
+
+    // 운영 상태 — 주문 정지 · 정지 시각 · 오늘(한국 날짜) 마감 시각
+    expect(me.orderingPaused).toBe(false);
+    expect(me.pausedAt).toBeNull();
+    expect(me.closesAt).toMatch(/^\d{4}-\d{2}-\d{2}T15:00:00\+09:00$/);
+
+    // 인기 메뉴는 id 배열 (최대 2개) — 이름 · 가격 같은 객체는 내려주지 않아요.
+    expect(me.popularMenuIds).toEqual([301, 302]);
+    expect(me).not.toHaveProperty('popularMenus');
+
+    // 주문 QR 값은 활성 코드 + 메뉴판 출처(src=board) + 배포한 웹 주소
+    expect(me.orderQrValue).toBe('https://bazaar.sdh.hs.kr/q/K7Q2M9X4TB?src=board');
+    expect(me).not.toHaveProperty('qr');
+
     expect(fakeBoothDetail.findMenus).toHaveBeenCalledWith(23);
-    expect(fakeBoard.findPopularMenus).toHaveBeenCalledWith(
+    expect(fakeBoothOperation.findBoothOperation).toHaveBeenCalledWith(23);
+    expect(fakeBoard.findPopularMenuIds).toHaveBeenCalledWith(
       23,
       expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
-      3,
+      2,
     );
   });
 
-  it('발급된 QR 이 없으면 qr 은 null 이다', async () => {
-    fakeBoard.findActiveQr.mockResolvedValue(null);
+  it('주문을 정지한 부스는 orderingPaused 와 pausedAt 을 함께 돌려준다', async () => {
+    vi.stubEnv('ORDER_QR_WEB_ORIGIN', 'https://bazaar.sdh.hs.kr');
+    fakeBoothOperation.findBoothOperation.mockResolvedValue(
+      boothOperation({ orderingPaused: true, pausedAt: '2026-12-07T03:10:00.000Z' }),
+    );
 
     const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
 
     expect(res.status).toBe(200);
-    expect(body<BoardMe>(res).qr).toBeNull();
+    expect(body<BoardMe>(res)).toMatchObject({
+      orderingPaused: true,
+      pausedAt: '2026-12-07T03:10:00.000Z',
+    });
+  });
+
+  it('배포 웹 주소(ORDER_QR_WEB_ORIGIN)가 없으면 요청이 들어온 주소로 주문 QR 값을 만든다', async () => {
+    vi.stubEnv('ORDER_QR_WEB_ORIGIN', '');
+
+    const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
+
+    expect(res.status).toBe(200);
+    // 예시 도메인을 코드에 박지 않고, 들어온 요청의 프로토콜 · 호스트를 써요.
+    expect(body<BoardMe>(res).orderQrValue).toMatch(
+      /^http:\/\/127\.0\.0\.1:\d+\/q\/K7Q2M9X4TB\?src=board$/,
+    );
+  });
+
+  it('발급된 QR 이 없으면 orderQrValue 는 null 이다', async () => {
+    fakeBoard.findActiveQrCode.mockResolvedValue(null);
+
+    const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
+
+    expect(res.status).toBe(200);
+    expect(body<BoardMe>(res).orderQrValue).toBeNull();
+  });
+
+  it('오늘 결제가 없으면 인기 메뉴 id 는 빈 배열이다', async () => {
+    fakeBoard.findPopularMenuIds.mockResolvedValue([]);
+
+    const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
+
+    expect(res.status).toBe(200);
+    expect(body<BoardMe>(res).popularMenuIds).toEqual([]);
   });
 
   it('연결한 부스가 지워졌으면 404 NOT_FOUND', async () => {
     fakeBoard.findBoothSummary.mockResolvedValue(null);
+    fakeBoothOperation.findBoothOperation.mockResolvedValue(null);
 
     const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
 
