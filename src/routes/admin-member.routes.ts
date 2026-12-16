@@ -1,4 +1,8 @@
 import { Router } from 'express';
+import { z } from 'zod';
+import { changeMember, changeLeader } from '../services/admin-roster-write.service.js';
+import { getMemberItem, getClassItem } from '../services/admin-member.service.js';
+import { idParam } from '../utils/id-param.js';
 
 import {
   exportMembers,
@@ -80,4 +84,66 @@ adminMemberRouter.get('/admin/members/sync', ...syncGuard, async (_req, res) => 
 
 adminMemberRouter.post('/admin/members/sync', ...syncGuard, async (_req, res) => {
   res.json(await syncMembers(res.locals.admin.account));
+});
+
+const rosterStaff = [
+  requireAdminSession,
+  loadAdminScope,
+  requireAdminRole(['admin', 'teacher']),
+] as const;
+const rosterAdmin = [requireAdminSession, loadAdminScope, requireAdminRole(['admin'])] as const;
+const positiveId = z.number().int().positive();
+const leaderBody = z.strictObject({ userId: positiveId.nullable() });
+const assignmentBody = z.discriminatedUnion('accountType', [
+  z.strictObject({ accountType: z.literal('student'), classId: positiveId }),
+  z.strictObject({ accountType: z.literal('teacher'), classId: z.null().optional() }),
+]);
+const teacherClassesBody = z.strictObject({
+  classes: z
+    .array(z.strictObject({ classId: positiveId, homeroom: z.boolean() }))
+    .refine(
+      (classes) => new Set(classes.map((entry) => entry.classId)).size === classes.length,
+      '같은 반을 중복 지정할 수 없어요.',
+    ),
+});
+const studentNoBody = z.strictObject({
+  studentNo: z
+    .string()
+    .regex(/^\d{4,5}$/)
+    .nullable(),
+});
+adminMemberRouter.put('/admin/classes/:id/leader', ...rosterStaff, async (req, res) => {
+  const id = idParam(req.params, 'id');
+  const { userId } = leaderBody.parse(req.body);
+  await changeLeader(res.locals.admin.account, id, userId);
+  res.json(await getClassItem(id));
+});
+adminMemberRouter.put('/admin/members/:userId/assignment', ...rosterAdmin, async (req, res) => {
+  const id = idParam(req.params, 'userId');
+  await changeMember(res.locals.admin.account, id, {
+    kind: 'assignment',
+    value: assignmentBody.parse(req.body),
+  });
+  res.json(await getMemberItem(id));
+});
+adminMemberRouter.delete('/admin/members/:userId/assignment', ...rosterAdmin, async (req, res) => {
+  const id = idParam(req.params, 'userId');
+  await changeMember(res.locals.admin.account, id, { kind: 'remove' });
+  res.json(await getMemberItem(id));
+});
+adminMemberRouter.put(
+  '/admin/members/:userId/teacher-classes',
+  ...rosterAdmin,
+  async (req, res) => {
+    const id = idParam(req.params, 'userId');
+    const { classes } = teacherClassesBody.parse(req.body);
+    await changeMember(res.locals.admin.account, id, { kind: 'teacherClasses', classes });
+    res.json(await getMemberItem(id));
+  },
+);
+adminMemberRouter.patch('/admin/members/:userId/student-no', ...rosterStaff, async (req, res) => {
+  const id = idParam(req.params, 'userId');
+  const { studentNo } = studentNoBody.parse(req.body);
+  await changeMember(res.locals.admin.account, id, { kind: 'studentNo', studentNo });
+  res.json(await getMemberItem(id));
 });

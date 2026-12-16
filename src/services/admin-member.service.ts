@@ -22,7 +22,7 @@ import type {
   VerifyCandidate,
 } from '../repositories/admin-member.repository.js';
 import * as auditLogRepository from '../repositories/audit-log.repository.js';
-import { BadRequestError, ForbiddenError } from '../utils/http-error.js';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../utils/http-error.js';
 
 /**
  * SRV-36: 회원 · 학교 명부 (백오피스)
@@ -63,7 +63,10 @@ export async function listClasses(scope: AdminScope, query: ClassesQuery): Promi
     grade: query.grade,
   });
 
-  const items: AdminClassItem[] = records.map((record) => ({
+  return { items: records.map(toClassItem) };
+}
+function toClassItem(record: adminMemberRepository.AdminClassRecord): AdminClassItem {
+  return {
     id: record.id,
     grade: record.grade,
     classNo: record.classNo,
@@ -71,9 +74,7 @@ export async function listClasses(scope: AdminScope, query: ClassesQuery): Promi
     assignedCount: record.assignedCount,
     booth: record.booth,
     leader: record.leader,
-  }));
-
-  return { items };
+  };
 }
 
 /**
@@ -417,4 +418,22 @@ export async function verifyMembers({
 
     return { verified: pendingIds.length, alreadyVerified: alreadyVerified.length };
   });
+}
+
+export async function getClassItem(classId: number) {
+  const [record] = await adminMemberRepository.findClasses({ classIds: [classId] });
+  if (!record) throw new NotFoundError();
+  return toClassItem(record);
+}
+export async function getMemberItem(userId: number) {
+  const [record] = await adminMemberRepository.findMembers(
+    { classIds: null, userId },
+    { limit: 1, offset: 0 },
+  );
+  if (!record) throw new NotFoundError();
+  const [cashiers, teacherClasses] = await Promise.all([
+    adminMemberRepository.findCashierUserIds([userId]),
+    teacherClassesByUserId([record]),
+  ]);
+  return toMemberItem(record, { cashierUserIds: new Set(cashiers), teacherClasses });
 }
