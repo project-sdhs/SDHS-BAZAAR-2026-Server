@@ -91,8 +91,31 @@ export async function lockBoothForQr(
 }
 
 /**
+ * 이 코드가 부스 QR 발급 이력에 이미 있는지 봐요. **비활성 · 지운 이력까지 모두** 대조해요.
+ *
+ * ERD 규칙 28 — 새 QR 코드는 이전에 발급한 QR 어느 것과도 겹치면 안 돼요. 결제 QR 조회
+ * (`findQrCode`)가 코드로 행을 고르기 때문에, 겹치면 예전에 인쇄한 QR 이 다른 부스를 가리킬 수 있어요.
+ * 부스와 상관없이 전체 이력을 봐요. (반드시 호출자가 연 트랜잭션의 connection 으로 불러요)
+ */
+export async function existsQrCodeInHistory(
+  connection: PoolConnection,
+  code: string,
+): Promise<boolean> {
+  const [rows] = await connection.execute<IdRow[]>(
+    `SELECT id
+     FROM booth_qr_codes
+     WHERE code = ?
+     LIMIT 1`,
+    [code],
+  );
+
+  return rows.length > 0;
+}
+
+/**
  * 부스의 활성 QR 을 발급해요. (활성 QR 이 하나도 없는 부스의 메뉴판 조회 때만 써요)
  *
+ * 부르기 전에 발급 이력과 겹치지 않는 코드인지 확인해야 해요. (`existsQrCodeInHistory` — ERD 규칙 28)
  * `issued_by_admin_id` 는 NULL 이에요. 관리자가 발급한 QR 이 아니라 서버가 준비한 QR 이기 때문이에요.
  * (QR 재발급 · 인쇄는 SRV-34 `POST /admin/booths/{id}/qr`)
  */

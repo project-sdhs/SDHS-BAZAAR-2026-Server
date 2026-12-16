@@ -17,6 +17,7 @@ const fakeBoard = vi.hoisted(() => ({
   findBoothIdByCode: vi.fn(),
   findBoothSummary: vi.fn(),
   findActiveQrCode: vi.fn(),
+  existsQrCodeInHistory: vi.fn(),
   findPopularMenuIds: vi.fn(),
   lockBoothForQr: vi.fn(),
   insertActiveQrCode: vi.fn(),
@@ -31,11 +32,13 @@ const fakeBoardDevice = vi.hoisted(() => ({
 }));
 const fakeBoothDetail = vi.hoisted(() => ({ findMenus: vi.fn() }));
 const fakeTransaction = vi.hoisted(() => ({ withTransaction: vi.fn() }));
+const fakeSettings = vi.hoisted(() => ({ lockSingleton: vi.fn() }));
 
 vi.mock('../src/repositories/board.repository.js', () => fakeBoard);
 vi.mock('../src/repositories/board-device.repository.js', () => fakeBoardDevice);
 vi.mock('../src/repositories/booth-detail.repository.js', () => fakeBoothDetail);
 vi.mock('../src/repositories/booth-operation.repository.js', () => fakeBoothOperation);
+vi.mock('../src/repositories/bazaar-settings.repository.js', () => fakeSettings);
 vi.mock('../src/db/transaction.js', () => fakeTransaction);
 vi.mock('../src/db/rate-limit.js', () => ({ checkRateLimit: vi.fn() }));
 
@@ -323,7 +326,9 @@ describe('GET /boards/me — 메뉴판 정보', () => {
     // 첫 조회에는 활성 QR 이 없고, 발급한 뒤 다시 읽으면 새 코드가 있어요.
     fakeBoard.findActiveQrCode.mockResolvedValue(null);
     fakeBoard.lockBoothForQr.mockResolvedValue(true);
+    fakeBoard.existsQrCodeInHistory.mockResolvedValue(false);
     fakeBoard.insertActiveQrCode.mockResolvedValue(undefined);
+    fakeSettings.lockSingleton.mockResolvedValue(undefined);
     // 발급은 한 트랜잭션 안에서 해요. (가짜 트랜잭션은 넘겨받은 함수를 그대로 실행)
     fakeTransaction.withTransaction.mockImplementation(
       (fn: (connection: unknown) => Promise<unknown>) => fn({}),
@@ -333,12 +338,52 @@ describe('GET /boards/me — 메뉴판 정보', () => {
 
     expect(res.status).toBe(200);
     // BoardMe.required — 200 응답의 주문 QR 값은 항상 문자열이에요.
+    // ERD 규칙 28 — 설정 행 → 부스 행 순서로 잠그고, 발급 이력과 대조한 뒤 저장해요.
+    expect(fakeSettings.lockSingleton).toHaveBeenCalledWith({});
     expect(fakeBoard.lockBoothForQr).toHaveBeenCalledWith({}, 23);
+    expect(fakeBoard.existsQrCodeInHistory).toHaveBeenCalledTimes(1);
     expect(fakeBoard.insertActiveQrCode).toHaveBeenCalledTimes(1);
 
     const issued = fakeBoard.insertActiveQrCode.mock.calls[0][2] as string;
     expect(issued).toMatch(/^[A-Z0-9]{10}$/);
     expect(body<BoardMe>(res).orderQrValue).toBe(`https://bazaar.sdh.hs.kr/q/${issued}?src=board`);
+  });
+
+  it('새 QR 코드가 발급 이력과 겹치면 다시 뽑아서 겹치지 않는 코드만 저장한다', async () => {
+    vi.stubEnv('ORDER_QR_WEB_ORIGIN', 'https://bazaar.sdh.hs.kr');
+    fakeBoard.findActiveQrCode.mockResolvedValue(null);
+    fakeBoard.lockBoothForQr.mockResolvedValue(true);
+    // 첫 번째로 뽑은 코드는 이미 다른 부스에 발급된 이력이 있고, 두 번째는 쓰지 않은 코드예요.
+    fakeBoard.existsQrCodeInHistory.mockResolvedValueOnce(true).mockResolvedValue(false);
+    fakeBoard.insertActiveQrCode.mockResolvedValue(undefined);
+    fakeSettings.lockSingleton.mockResolvedValue(undefined);
+    fakeTransaction.withTransaction.mockImplementation(
+      (fn: (connection: unknown) => Promise<unknown>) => fn({}),
+    );
+
+    const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
+
+    expect(res.status).toBe(200);
+    expect(fakeBoard.existsQrCodeInHistory).toHaveBeenCalledTimes(2);
+    expect(fakeBoard.insertActiveQrCode).toHaveBeenCalledTimes(1);
+  });
+
+  it('쓰지 않은 QR 코드를 만들지 못하면 500 QR_CODE_GENERATION_FAILED 로 끝난다', async () => {
+    vi.stubEnv('ORDER_QR_WEB_ORIGIN', 'https://bazaar.sdh.hs.kr');
+    fakeBoard.findActiveQrCode.mockResolvedValue(null);
+    fakeBoard.lockBoothForQr.mockResolvedValue(true);
+    // 뽑는 코드마다 모두 이력과 겹치는 상황이에요.
+    fakeBoard.existsQrCodeInHistory.mockResolvedValue(true);
+    fakeSettings.lockSingleton.mockResolvedValue(undefined);
+    fakeTransaction.withTransaction.mockImplementation(
+      (fn: (connection: unknown) => Promise<unknown>) => fn({}),
+    );
+
+    const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
+
+    expect(res.status).toBe(500);
+    expect(body<{ code: string }>(res).code).toBe('QR_CODE_GENERATION_FAILED');
+    expect(fakeBoard.insertActiveQrCode).not.toHaveBeenCalled();
   });
 
   it('오늘 마감 시각은 한국 날짜 경계를 따라 UTC 로 내려간다', async () => {

@@ -8,6 +8,7 @@ import {
   type BoardConnectResult,
   type BoardMe,
 } from '../models/board.model.js';
+import { lockSingleton } from '../repositories/bazaar-settings.repository.js';
 import * as boardRepository from '../repositories/board.repository.js';
 import * as boothDetailRepository from '../repositories/booth-detail.repository.js';
 import { findBoothOperation } from '../repositories/booth-operation.repository.js';
@@ -31,6 +32,9 @@ export async function connectBoard(boothId: number): Promise<BoardConnectResult>
 
   return { token, boothId };
 }
+
+/** 새 QR 코드가 이전 발급 이력과 겹쳤을 때 다시 뽑아 보는 횟수 (10자리 영문 · 숫자라 실제로는 거의 겹치지 않아요) */
+const QR_CODE_ISSUE_ATTEMPTS = 5;
 
 export interface BoardMeOptions {
   /** 운영 상태 · 한국 날짜 계산 시각. 기본값은 지금이에요. */
@@ -92,10 +96,16 @@ export async function getBoardMe(boothId: number, options: BoardMeOptions = {}):
  * 활성 QR 이 하나도 없는 부스에 QR 을 하나 발급해요.
  *
  * 부스 행을 잠그고 그 안에서 다시 확인해서, 메뉴판이 동시에 여러 번 조회해도 활성 QR 은 하나예요.
- * (재발급과 같은 규칙 — ERD 규칙 28) 부스가 그사이 지워졌으면 404 NOT_FOUND 예요.
+ *
+ * ERD 규칙 28 — QR 을 발급하는 트랜잭션은 **설정 행 → 부스 행** 순서로 잠그고, 새 코드를
+ * **이전 QR 전체(비활성 · 지운 이력 포함)** 와 대조해 겹치면 다시 뽑아요. 겹치지 않는 코드만 저장해요.
+ * 부스가 그사이 지워졌으면 404 NOT_FOUND 예요.
  */
 async function issueActiveQrCode(boothId: number): Promise<string> {
   return withTransaction(async (connection) => {
+    // 설정 행을 먼저 잠그고 부스 행을 잠가요. (QR 발급 경로가 모두 같은 순서 — 교착 방지)
+    await lockSingleton(connection);
+
     if (!(await boardRepository.lockBoothForQr(connection, boothId))) {
       throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
     }
@@ -106,9 +116,22 @@ async function issueActiveQrCode(boothId: number): Promise<string> {
       return issued;
     }
 
-    const code = randomQrCode();
-    await boardRepository.insertActiveQrCode(connection, boothId, code);
+    for (let attempt = 0; attempt < QR_CODE_ISSUE_ATTEMPTS; attempt += 1) {
+      const code = randomQrCode();
 
-    return code;
+      // 이전에 발급한 QR 어느 것과도 겹치면 다시 뽑아요. (다른 부스의 코드 포함)
+      if (await boardRepository.existsQrCodeInHistory(connection, code)) {
+        continue;
+      }
+
+      await boardRepository.insertActiveQrCode(connection, boothId, code);
+
+      return code;
+    }
+
+    throw new InternalServerError({
+      code: 'QR_CODE_GENERATION_FAILED',
+      message: '주문 QR 코드를 만들지 못했어요. 잠시 뒤 다시 시도해 주세요.',
+    });
   });
 }
