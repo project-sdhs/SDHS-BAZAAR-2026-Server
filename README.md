@@ -91,9 +91,9 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `PATCH /admin/settings`      | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                  |
 | `GET /admin/group-mapping`   | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                   |
 | `PUT /admin/group-mapping`   | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`  |
-| `GET /pay/qr/{code}`       | `200` 결제 화면 정보(부스 · 메뉴 · 내 잔액) · `?src=print`·`board` · 모르는 QR 은 `404` `QR_INVALID`                                                         |
-| `POST /payments`           | 본문 `{ qrCode, source, items, clientTotal }` + `Idempotency-Key` → `200` 영수증 · 잔액 부족 `409` `INSUFFICIENT_CREDIT`                                     |
-| `GET /payments/{id}`       | `200` 결제 상세(영수증 + 상태 · 출처 · 환불 시각) · 내 결제가 아니면 `404`                                                                                   |
+| `GET /pay/qr/{code}`         | `200` 결제 화면 정보(부스 · 메뉴 · 내 잔액) · `?src=print`·`board` · 모르는 QR 은 `404` `QR_INVALID`                                                         |
+| `POST /payments`             | 본문 `{ qrCode, source, items, clientTotal }` + `Idempotency-Key` → `200` 영수증 · 잔액 부족 `409` `INSUFFICIENT_CREDIT`                                     |
+| `GET /payments/{id}`         | `200` 결제 상세(영수증 + 상태 · 출처 · 환불 시각) · 내 결제가 아니면 `404`                                                                                   |
 | 없는 경로                    | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
 | 잘못된 본문                  | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
 
@@ -159,7 +159,7 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - 서버가 메뉴 가격으로 다시 계산해요. 이 부스 메뉴가 품절 · 삭제됐으면 `409` `MENU_CHANGED` (`serverTotal: null` · `changedMenuIds`), 앱이 보여 준 합계(`clientTotal`)와 다르면 `409` `MENU_CHANGED` (`serverTotal` · `changedMenuIds`) 예요. 앱은 메뉴 단가를 보내지 않아서, 합계만 다를 때 `changedMenuIds` 는 빈 목록이에요.
   - **다른 부스의 메뉴 id · 없는 메뉴 id** 는 QR 을 다시 읽어도 풀리지 않는 잘못된 요청이라 `400` `VALIDATION_FAILED` (`fields.items`) 예요. 결제 · 원장 · 결제 번호가 하나도 남지 않아요.
   - 잔액이 모자라면 `409` `INSUFFICIENT_CREDIT` (`balance` · `total` · `shortfall`) 이고 결제 행도 남기지 않아요.
-  - 결제 번호(`no`)는 부스별 · 한국 날짜(`business_date`) 기준으로 올라가요. 그날 첫 번호는 설정 `daily_payment_no_reset` 이 켜져 있으면 `1`, 꺼져 있으면 직전 날짜 마지막 번호 + 1 이에요. (ERD 규칙 12) 같은 부스의 결제가 겹쳐도 부스 행 잠금으로 줄을 서서 번호가 겹치지 않고, 날짜가 바뀌는 첫 결제가 동시에 와도 그날 카운터는 하나예요.
+  - 결제 번호(`no`)는 부스별 · 한국 날짜(`business_date`) 기준으로 올라가요. 그날 첫 번호는 설정 `daily_payment_no_reset` 이 켜져 있으면 `1`, 꺼져 있으면 **직전 날짜(오늘보다 앞선 가장 최근 날짜)의 마지막 번호 + 1** 이에요. (ERD 규칙 12) 오래전에 더 큰 번호를 썼더라도 그 값이 아니라 직전 날짜에서 이어 가요. (예: 사흘 전 100번 · 어제 7번이면 오늘 첫 번호는 8) 같은 부스의 결제가 겹쳐도 부스 행 잠금으로 줄을 서서 번호가 겹치지 않고, 날짜가 바뀌는 첫 결제가 동시에 와도 그날 카운터는 하나예요.
   - 결제 시각(`paidAt`)과 결제일(`business_date`)은 트랜잭션에서 읽은 **DB 시각 T 하나**에서 나와요. (ERD 규칙 6) 앱이 보낸 시각을 쓰지 않아서, 자정 직전에 들어온 요청이 잠금을 기다렸다 자정 뒤에 저장되더라도 `paidAt` 의 한국 날짜와 결제일 · 결제 번호 날짜가 함께 넘어가요.
   - 결제 메뉴에는 결제 당시 이름 · 단가를 복사해 둬요. (`payment_items.menu_name` · `unit_price`)
   - 같은 `Idempotency-Key` 로 다시 오면 DB 에 남은 결제를 그대로 `200` 으로 돌려줘요. 다른 본문이면 `422` `VALIDATION_FAILED` 예요. (Redis 응답이 사라져도 결제가 두 번 되지 않아요 — 공통 규칙 11)

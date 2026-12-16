@@ -45,7 +45,12 @@ const fakePayments = vi.hoisted(() => ({
   findPaymentByKey: vi.fn(),
   findPaymentDetail: vi.fn(),
 }));
-const fakeSse = vi.hoisted(() => ({ sseHub: { publish: vi.fn() } }));
+// sse.js 는 결제 이벤트 발행(sseHub.publish)과 부스 운영 스트림(openSseStream, SRV-30)을 함께 내요.
+// 이 테스트는 결제만 보므로 스트림은 아무것도 하지 않는 가짜로 둬요.
+const fakeSse = vi.hoisted(() => ({
+  sseHub: { publish: vi.fn() },
+  openSseStream: () => () => undefined,
+}));
 
 vi.mock('../src/repositories/user.repository.js', () => fakeUsers);
 vi.mock('../src/services/public-settings.service.js', () => fakePublicSettings);

@@ -241,9 +241,13 @@ export async function reservePaymentNo(
 }
 
 /**
- * 그 부스가 `businessDate` 전까지 쓴 마지막 결제 번호. (없으면 0)
+ * 그 부스가 `businessDate` 바로 앞 날짜에 쓴 마지막 결제 번호. (앞선 날짜가 없으면 0)
  *
- * 카운터와 결제 행을 함께 봐요. 카운터가 없거나 비어 있는 날이 있어도 번호가 겹치지 않게요.
+ * ERD 규칙 12: 일일 번호 초기화를 끄면 **직전 날짜의 `last_no` + 1** 에서 이어 가요.
+ * 그래서 날짜가 가장 늦은 날의 번호를 먼저 고르고, 그날 안에서 가장 큰 번호를 써요.
+ * (오래전에 100번까지 받았고 어제는 초기화로 7번까지 받았다면, 오늘 첫 번호는 8이에요 — 101 이 아니에요)
+ *
+ * 카운터와 결제 행을 함께 봐요. 카운터 행이 없는 날이 있어도 결제 번호로 이어 갈 수 있게요.
  */
 async function findLastPaymentNoBefore(
   connection: PoolConnection,
@@ -251,20 +255,22 @@ async function findLastPaymentNoBefore(
   businessDate: string,
 ): Promise<number> {
   const [rows] = await connection.execute<LastNoRow[]>(
-    `SELECT COALESCE(MAX(used_no), 0) AS last_no
+    `SELECT used_no AS last_no
      FROM (
-       SELECT last_no AS used_no
+       SELECT business_date, last_no AS used_no
        FROM booth_daily_payment_counters
        WHERE booth_id = ?
          AND business_date < ?
          AND deleted_at IS NULL
        UNION ALL
-       SELECT payment_no AS used_no
+       SELECT business_date, payment_no AS used_no
        FROM payments
        WHERE booth_id = ?
          AND business_date < ?
          AND deleted_at IS NULL
-     ) used`,
+     ) used
+     ORDER BY business_date DESC, used_no DESC
+     LIMIT 1`,
     [boothId, businessDate, boothId, businessDate],
   );
 

@@ -764,6 +764,150 @@ describe('QR 결제 (DB)', () => {
     }
   });
 
+  it('오래전 번호가 더 커도 직전 날짜의 마지막 번호에서 이어 간다', async () => {
+    await getPool().query(
+      'UPDATE bazaar_settings SET daily_payment_no_reset = FALSE WHERE deleted_at IS NULL',
+    );
+
+    try {
+      const userId = await createUser(10_000);
+      const boothId = await createBooth();
+      const code = await createQr(boothId);
+      const menuId = await createMenu(boothId, 1000);
+
+      // 사흘 전 100번까지, 그저께 50번까지 받았고, 어제는 매일 초기화로 7번까지 받았어요.
+      // (오래전 번호가 더 커도 오늘 첫 번호는 직전 날짜인 어제의 7 + 1 = 8 이에요)
+      for (const [daysAgo, lastNo] of [
+        [3, 100],
+        [2, 50],
+        [1, 7],
+      ] as const) {
+        await insert('booth_daily_payment_counters', {
+          booth_id: boothId,
+          business_date: seoulDate(daysAgo),
+          last_no: lastNo,
+        });
+      }
+
+      const body = {
+        qrCode: code,
+        source: 'print' as const,
+        items: [{ menuId, quantity: 1 }],
+        clientTotal: 1000,
+      };
+
+      const receipt = await createPayment({
+        userId,
+        buyerName: '이재원',
+        idempotencyKey: idempotencyKey(),
+        requestHash: BODY_HASH(body),
+        body,
+      });
+
+      expect(receipt.no).toBe(8);
+    } finally {
+      await getPool().query(
+        'UPDATE bazaar_settings SET daily_payment_no_reset = TRUE WHERE deleted_at IS NULL',
+      );
+    }
+  });
+
+  it('초기화를 켰다 끄면 그 직전 날짜의 마지막 번호에서 이어 간다', async () => {
+    await getPool().query(
+      'UPDATE bazaar_settings SET daily_payment_no_reset = FALSE WHERE deleted_at IS NULL',
+    );
+
+    try {
+      const userId = await createUser(10_000);
+      const boothId = await createBooth();
+      const code = await createQr(boothId);
+      const menuId = await createMenu(boothId, 1000);
+
+      // 어제까지는 매일 초기화가 켜져 있어서 1번부터 다시 셌고(3번까지), 오늘 끄면 4번부터예요.
+      await insert('booth_daily_payment_counters', {
+        booth_id: boothId,
+        business_date: seoulDate(1),
+        last_no: 3,
+      });
+
+      const body = {
+        qrCode: code,
+        source: 'print' as const,
+        items: [{ menuId, quantity: 1 }],
+        clientTotal: 1000,
+      };
+
+      const first = await createPayment({
+        userId,
+        buyerName: '이재원',
+        idempotencyKey: idempotencyKey(),
+        requestHash: BODY_HASH(body),
+        body,
+      });
+      const second = await createPayment({
+        userId,
+        buyerName: '이재원',
+        idempotencyKey: idempotencyKey(),
+        requestHash: BODY_HASH(body),
+        body,
+      });
+
+      expect([first.no, second.no]).toEqual([4, 5]);
+    } finally {
+      await getPool().query(
+        'UPDATE bazaar_settings SET daily_payment_no_reset = TRUE WHERE deleted_at IS NULL',
+      );
+    }
+  });
+
+  it('직전 날짜에 카운터 행이 없어도 그날 결제 번호에서 이어 간다', async () => {
+    await getPool().query(
+      'UPDATE bazaar_settings SET daily_payment_no_reset = FALSE WHERE deleted_at IS NULL',
+    );
+
+    try {
+      const userId = await createUser(10_000);
+      const boothId = await createBooth();
+      const code = await createQr(boothId);
+      const menuId = await createMenu(boothId, 1000);
+
+      // 어제 결제 번호 5까지를 결제 행으로만 남겼어요. (카운터 행은 없음)
+      await insert('payments', {
+        user_id: userId,
+        booth_id: boothId,
+        source: 'print',
+        status: 'completed',
+        payment_no: 5,
+        total_amount: 1000,
+        paid_at: new Date(),
+        business_date: seoulDate(1),
+        idempotency_key: idempotencyKey(),
+        request_hash: 'a'.repeat(64),
+      });
+
+      const body = {
+        qrCode: code,
+        source: 'print' as const,
+        items: [{ menuId, quantity: 1 }],
+        clientTotal: 1000,
+      };
+
+      const receipt = await createPayment({
+        userId,
+        buyerName: '이재원',
+        idempotencyKey: idempotencyKey(),
+        requestHash: BODY_HASH(body),
+        body,
+      });
+
+      expect(receipt.no).toBe(6);
+    } finally {
+      await getPool().query(
+        'UPDATE bazaar_settings SET daily_payment_no_reset = TRUE WHERE deleted_at IS NULL',
+      );
+    }
+  });
+
   it('다음 날 첫 결제 두 건이 동시에 와도 번호가 이어지고 그날 카운터는 하나다', async () => {
     await getPool().query(
       'UPDATE bazaar_settings SET daily_payment_no_reset = FALSE WHERE deleted_at IS NULL',
