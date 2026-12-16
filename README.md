@@ -91,6 +91,10 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `PATCH /admin/settings`      | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                  |
 | `GET /admin/group-mapping`   | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                   |
 | `PUT /admin/group-mapping`   | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`  |
+| `GET /admin/admins`          | 백오피스 세션 → `200` `{ "items": [계정, …] }` (id 순 · `scope` 는 `GET /admin/me` 와 같은 모양) · **관리자만** (`403` `NOT_ADMIN`)                          |
+| `POST /admin/admins`         | 본문 `{ "email", "name", "role", "scope", "userId" }` → `201` 만든 계정 · 이메일이 겹치면 `409` `CONFLICT`                                                   |
+| `PATCH /admin/admins/{id}`   | 본문 `{ "name": "김민정" }` 처럼 바꿀 값만 → `200` 바뀐 계정 · 없으면 `404` · 마지막 관리자를 내리면 `409` `CONFLICT`                                        |
+| `DELETE /admin/admins/{id}`  | `204` 본문 없음 · 없으면 `404` · 마지막 관리자 · 자기 계정이면 `409` `CONFLICT`                                                                              |
 | 없는 경로                    | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
 | 잘못된 본문                  | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
 
@@ -287,6 +291,23 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - 교체는 설정 1행(`bazaar_settings`)을 `FOR UPDATE` 로 **먼저 잠근 뒤** 지금 매핑을 다시 읽어서 해요. 매핑이 비어 있어도 공통 잠금점이 있어 두 요청이 직렬화되고, 같은 이메일 행이 둘 생기지 않아요. (ERD 서버 규칙 38)
 
 에러 응답은 모두 `{ code, message }` 모양이에요. 코드에서 에러를 내려면 `throw new HttpError(404, 'BOOTH_NOT_FOUND', '부스를 찾을 수 없습니다.')`.
+
+### 설정 — 관리자 계정 (SRV-43)
+
+백오피스 계정(관리자 · 선생님 · 반장)을 추가 · 수정 · 삭제하는 API 네 개예요. **관리자(`admin`)만** 쓸 수 있어요.
+선생님 · 반장이 부르면 `403 NOT_ADMIN`, 세션이 없으면 `401 UNAUTHORIZED` 이고, 바꾸는 요청(`POST` · `PATCH` · `DELETE`)은 `Origin` · `X-CSRF-Token` 이 맞아야 해요. (SRV-06 · SRV-09 · SRV-33)
+
+- `GET /admin/admins` — 살아 있는 계정을 id 순으로 돌려줘요. 한 건은 `{ id, email, name, role, scope: { all, boothIds, canReviewPayments, canReviewCharges }, createdAt, lastLoginAt }` 이에요. `scope` 는 `GET /admin/me` 와 같은 모양(`AdminScopePayload`)이라 화면이 같은 코드로 그려요.
+- `POST /admin/admins` — 본문 `{ email, name?, role, scope?, userId? }` → `201` 만든 계정.
+  - `email` 은 소문자로 저장하는 로그인 키예요. 살아 있는 계정과 겹치면 `409 CONFLICT` 예요.
+  - **관리자(`admin`)는 범위 · 검토 권한이 항상 전체**예요. `scope.all` · `canReviewPayments` · `canReviewCharges` 를 `false` 로 보내도 항상 `true` 로 저장해요. (ERD 서버 규칙 45)
+  - 반장(`class_leader`) 계정은 **앱 회원(`userId`)이 필수**예요. 담당 범위는 저장하지 않고 그 회원의 반장 지정에서 계산하므로, `scope.boothIds` 를 보내면 `400 VALIDATION_FAILED` (`fields.scope.boothIds`) 예요. 한 회원에는 살아 있는 계정 하나만 만들 수 있어요. (`409`)
+  - `scope.boothIds` 는 담당 부스 id 배열이에요. 중복은 빼고 오름차순으로 저장하고, 없거나 지운 부스가 섞여 있으면 `400` (`fields.scope.boothIds`) 예요.
+- `PATCH /admin/admins/{id}` — 보낸 값만 바꿔요. `scope.boothIds` 를 보내면 담당 부스를 **통째로 교체**해요. (빠진 부스 매핑은 `deleted_at` 만 채워 이력으로 남겨요) 없는 계정은 `404 NOT_FOUND`, 이메일이 겹치면 `409 CONFLICT` 예요.
+- `DELETE /admin/admins/{id}` — `204`(본문 없음). 계정을 soft delete 하고 담당 범위 매핑도 함께 지우며, **그 계정의 백오피스 세션도 지워요.** (Redis)
+  - **마지막 관리자**는 지울 수도, 관리자 역할에서 내릴 수도 없어요. (`409 CONFLICT`)
+  - **자기 계정**은 지울 수 없어요. (`409 CONFLICT` — 스스로 잠기지 않게)
+- 쓰기는 설정 1행(`bazaar_settings`)과 관리자(`role = 'admin'`) 행을 `FOR UPDATE` 로 잠근 뒤 **같은 트랜잭션**에서 확인 · 저장 · 관리 기록(`admin_account.create` · `update` · `delete`)을 해요. (ERD 서버 규칙 1 · 2 · 45, SRV-14)
 
 ### 크레딧 조정 (SRV-39)
 
