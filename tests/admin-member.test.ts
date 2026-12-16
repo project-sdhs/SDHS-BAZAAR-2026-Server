@@ -68,6 +68,9 @@ vi.mock('../src/repositories/app-scope.repository.js', () => appScopes);
 
 const app = createApp();
 
+const sync = vi.hoisted(() => ({ latestSync: vi.fn(), syncMembers: vi.fn() }));
+vi.mock('../src/services/member-sync.service.js', () => sync);
+
 function adminAccount(overrides: Partial<AdminAccount> = {}): AdminAccount {
   return {
     id: 7,
@@ -233,6 +236,27 @@ describe('백오피스 세션 · 역할', () => {
     expect(res.status).toBe(403);
     expect(res.body).toMatchObject({ code: 'FORBIDDEN' });
     expect(members.findVerifyCandidates).not.toHaveBeenCalled();
+  });
+});
+
+describe('SRV-37 /admin/members/sync', () => {
+  const path = '/admin/members/sync';
+
+  it('returns the latest run and executes as the signed-in admin', async () => {
+    sync.latestSync.mockResolvedValue(null);
+    expect((await get(path)).body).toEqual({ lastRun: null });
+    sync.syncMembers.mockResolvedValue({ status: 'succeeded' });
+    expect((await post(path, {})).body).toEqual({ status: 'succeeded' });
+    expect(sync.syncMembers).toHaveBeenCalledWith(adminAccount());
+  });
+
+  it('requires a session, CSRF and an administrator or teacher', async () => {
+    await request(app).get(path).expect(401);
+    await request(app).post(path).set('Cookie', `sid=${SESSION_ID}`).expect(403);
+    accounts.findById.mockResolvedValue(adminAccount({ role: 'class_leader' }));
+    await get(path).expect(403);
+    await post(path, {}).expect(403);
+    expect(sync.syncMembers).not.toHaveBeenCalled();
   });
 });
 

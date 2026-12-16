@@ -15,6 +15,7 @@ import {
   membersQuery,
   verifyMembersBody,
 } from '../models/admin-member.model.js';
+import { latestSync, syncMembers } from '../services/member-sync.service.js';
 
 /**
  * SRV-36: 회원 · 학교 명부 (백오피스)
@@ -66,3 +67,17 @@ adminMemberRouter.post(
   validateRequest({ body: verifyMembersBody }),
   verifyMembers,
 );
+
+const syncGuard = [
+  requireAdminSession,
+  loadAdminScope,
+  requireAdminRole(['admin', 'teacher']),
+] as const;
+
+adminMemberRouter.get('/admin/members/sync', ...syncGuard, async (_req, res) => {
+  res.json({ lastRun: await latestSync() });
+});
+
+adminMemberRouter.post('/admin/members/sync', ...syncGuard, async (_req, res) => {
+  res.json(await syncMembers(res.locals.admin.account));
+});
