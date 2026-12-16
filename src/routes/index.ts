@@ -15,6 +15,7 @@ import { chargeRouter } from './charge.routes.js';
 import { classMemberRouter } from './class-member.routes.js';
 import { creditRouter } from './credit.routes.js';
 import { healthRouter } from './health.routes.js';
+import { paymentRouter, qrPayRouter } from './payment.routes.js';
 import { publicSettingsRouter } from './public-settings.routes.js';
 import { usersRouter } from './users.routes.js';
 
@@ -58,6 +59,9 @@ router.use('/booths', boothDetailRouter);
 
 // 충전 요청은 /credits/charge, 상태는 /credits/charge/{id} 라서 루트에 붙여요. (SRV-26)
 router.use(chargeRouter);
+// QR 결제 (SRV-28)
+router.use('/pay', qrPayRouter);
+router.use('/payments', paymentRouter);
 // 크레딧 잔액은 /me/credit, 거래 내역은 /transactions 라서 루트에 붙여요. (SRV-25)
 router.use(creditRouter);
 
