@@ -6,6 +6,8 @@ const emptyToUndefined = (value: unknown) =>
 
 // 서버가 쓰는 환경 변수 목록. 새 값이 필요하면 여기에 추가하고 .env.example 도 함께 고쳐요.
 const envSchema = z.object({
+  GOOGLE_APPLICATION_CREDENTIALS: z.preprocess(emptyToUndefined, z.string().optional()),
+  GOOGLE_DIRECTORY_ADMIN_EMAIL: z.preprocess(emptyToUndefined, z.email().optional()),
   NODE_ENV: z.preprocess(
     emptyToUndefined,
     z.enum(['development', 'test', 'production']).default('development'),
