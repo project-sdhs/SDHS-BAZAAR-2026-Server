@@ -222,7 +222,8 @@ describe('board.repository · board.service (실제 DB)', () => {
     // 운영 상태 (SRV-13) — 정지하지 않았고, 마감은 오늘(한국 날짜) 15:00 이에요.
     expect(me.orderingPaused).toBe(false);
     expect(me.pausedAt).toBeNull();
-    expect(me.closesAt).toBe(`${BUSINESS_DATE}T15:00:00+09:00`);
+    // 오늘(한국 12-07) 15:00 마감은 UTC 06:00 이에요.
+    expect(me.closesAt).toBe('2026-12-07T06:00:00.000Z');
 
     // 무효화된 이전 QR 이 아니라 지금 쓰는 QR 로 만든 주문 QR 값이에요. (src=board)
     expect(me.orderQrValue).toBe('https://bazaar.sdh.hs.kr/q/K7Q2M9X4TB?src=board');
@@ -277,17 +278,6 @@ describe('board.repository · board.service (실제 DB)', () => {
     expect(me.popularMenuIds).toEqual([thirdMenu, menuId]);
   });
 
-  it('발급된 QR 이 없으면 orderQrValue 는 null 이다', async () => {
-    await connection.query('UPDATE booth_qr_codes SET deactivated_at = ? WHERE booth_id = ?', [
-      new Date(),
-      boothId,
-    ]);
-
-    const me = await getBoardMe(boothId, { now: NOON, requestOrigin: 'https://bazaar.sdh.hs.kr' });
-
-    expect(me.orderQrValue).toBeNull();
-  });
-
   it('연결한 부스가 지워지면 404 NOT_FOUND', async () => {
     await connection.query('UPDATE booths SET deleted_at = CURRENT_TIMESTAMP(3) WHERE id = ?', [
       boothId,
@@ -330,6 +320,7 @@ describe('POST /boards/connect · GET /boards/me (실제 DB · 기기 토큰)', 
   afterAll(async () => {
     const pool = getPool();
     await pool.execute('DELETE FROM board_devices WHERE booth_id = ?', [boothId]);
+    await pool.execute('DELETE FROM booth_qr_codes WHERE booth_id = ?', [boothId]);
     await pool.execute('DELETE FROM menus WHERE booth_id = ?', [boothId]);
     await pool.execute('DELETE FROM booths WHERE id = ?', [boothId]);
 
@@ -379,6 +370,41 @@ describe('POST /boards/connect · GET /boards/me (실제 DB · 기기 토큰)', 
     expect(rows[0].token_hash).not.toBe(firstBody.token);
     expect(rows[0].revoked_at).not.toBeNull();
     expect(rows[1].revoked_at).toBeNull();
+  });
+
+  it('활성 QR 이 없으면 그 자리에서 하나 발급하고 orderQrValue 를 채운다', async () => {
+    const connected = await request(app).post('/boards/connect').send({ boothCode });
+    const token = (connected.body as BoardConnectResult).token;
+
+    // 이 부스의 QR 을 모두 무효화해요. (실제 커밋 — 발급이 새 트랜잭션이라 잠금이 보여야 해요)
+    await getPool().execute(
+      'UPDATE booth_qr_codes SET deactivated_at = CURRENT_TIMESTAMP(3) WHERE booth_id = ?',
+      [boothId],
+    );
+
+    const noQr = await request(app).get('/boards/me').set('Authorization', `Board ${token}`);
+    expect(noQr.status).toBe(200);
+
+    const me = noQr.body as BoardMe;
+    // BoardMe.required — 200 응답의 주문 QR 값은 항상 문자열이에요.
+    expect(me.orderQrValue).toMatch(/\/q\/[A-Z0-9]{10}\?src=board$/);
+
+    const [rows] = await getPool().execute<RowDataPacket[]>(
+      `SELECT code, issued_by_admin_id
+       FROM booth_qr_codes
+       WHERE booth_id = ? AND deactivated_at IS NULL AND deleted_at IS NULL`,
+      [boothId],
+    );
+    expect(rows).toHaveLength(1);
+    expect(me.orderQrValue).toContain(`/q/${String(rows[0].code)}?`);
+    // 서버가 준비한 QR 이라 발급 관리자는 NULL 이에요.
+    expect(rows[0].issued_by_admin_id).toBeNull();
+
+    // 다시 조회해도 활성 QR 을 또 만들지 않아요. (요청마다 주소가 달라질 수 있어 QR 코드로 비교)
+    const again = await request(app).get('/boards/me').set('Authorization', `Board ${token}`);
+    const codeOf = (value: string): string =>
+      /\/q\/([A-Z0-9]{10})\?src=board$/.exec(value)?.[1] ?? '';
+    expect(codeOf((again.body as BoardMe).orderQrValue)).toBe(codeOf(me.orderQrValue));
   });
 
   it('없는 부스 코드는 404 NOT_FOUND', async () => {

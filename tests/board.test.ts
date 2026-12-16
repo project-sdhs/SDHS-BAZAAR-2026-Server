@@ -18,6 +18,8 @@ const fakeBoard = vi.hoisted(() => ({
   findBoothSummary: vi.fn(),
   findActiveQrCode: vi.fn(),
   findPopularMenuIds: vi.fn(),
+  lockBoothForQr: vi.fn(),
+  insertActiveQrCode: vi.fn(),
 }));
 const fakeBoothOperation = vi.hoisted(() => ({ findBoothOperation: vi.fn() }));
 const fakeBoardDevice = vi.hoisted(() => ({
@@ -268,7 +270,9 @@ describe('GET /boards/me — 메뉴판 정보', () => {
     // 운영 상태 — 주문 정지 · 정지 시각 · 오늘(한국 날짜) 마감 시각
     expect(me.orderingPaused).toBe(false);
     expect(me.pausedAt).toBeNull();
-    expect(me.closesAt).toMatch(/^\d{4}-\d{2}-\d{2}T15:00:00\+09:00$/);
+    // 오늘 마감 시각은 한국 15:00 을 UTC 로 직렬화한 값이에요. (API 4855~4858행)
+    expect(me.closesAt).toMatch(/^\d{4}-\d{2}-\d{2}T06:00:00\.000Z$/);
+    expect(new Date(me.closesAt).toISOString()).toBe(me.closesAt);
 
     // 인기 메뉴는 id 배열 (최대 2개) — 이름 · 가격 같은 객체는 내려주지 않아요.
     expect(me.popularMenuIds).toEqual([301, 302]);
@@ -314,13 +318,57 @@ describe('GET /boards/me — 메뉴판 정보', () => {
     );
   });
 
-  it('발급된 QR 이 없으면 orderQrValue 는 null 이다', async () => {
+  it('활성 QR 이 없으면 그 자리에서 발급해 orderQrValue 를 채운다', async () => {
+    vi.stubEnv('ORDER_QR_WEB_ORIGIN', 'https://bazaar.sdh.hs.kr');
+    // 첫 조회에는 활성 QR 이 없고, 발급한 뒤 다시 읽으면 새 코드가 있어요.
     fakeBoard.findActiveQrCode.mockResolvedValue(null);
+    fakeBoard.lockBoothForQr.mockResolvedValue(true);
+    fakeBoard.insertActiveQrCode.mockResolvedValue(undefined);
+    // 발급은 한 트랜잭션 안에서 해요. (가짜 트랜잭션은 넘겨받은 함수를 그대로 실행)
+    fakeTransaction.withTransaction.mockImplementation(
+      (fn: (connection: unknown) => Promise<unknown>) => fn({}),
+    );
 
     const res = await request(app).get('/boards/me').set('Authorization', `Board ${TOKEN}`);
 
     expect(res.status).toBe(200);
-    expect(body<BoardMe>(res).orderQrValue).toBeNull();
+    // BoardMe.required — 200 응답의 주문 QR 값은 항상 문자열이에요.
+    expect(fakeBoard.lockBoothForQr).toHaveBeenCalledWith({}, 23);
+    expect(fakeBoard.insertActiveQrCode).toHaveBeenCalledTimes(1);
+
+    const issued = fakeBoard.insertActiveQrCode.mock.calls[0][2] as string;
+    expect(issued).toMatch(/^[A-Z0-9]{10}$/);
+    expect(body<BoardMe>(res).orderQrValue).toBe(`https://bazaar.sdh.hs.kr/q/${issued}?src=board`);
+  });
+
+  it('오늘 마감 시각은 한국 날짜 경계를 따라 UTC 로 내려간다', async () => {
+    const service = await import('../src/services/board.service.js');
+
+    // 한국 2026-12-08 00:30 (UTC 2026-12-07 15:30) — 마감은 그날(12-08) 15:00 이에요.
+    const afterMidnight = await service.getBoardMe(23, {
+      now: new Date('2026-12-07T15:30:00.000Z'),
+      requestOrigin: 'https://bazaar.sdh.hs.kr',
+    });
+    expect(afterMidnight.closesAt).toBe('2026-12-08T06:00:00.000Z');
+
+    // 같은 날 한국 14:00 (UTC 05:00) — 마감은 그날 15:00, 즉 UTC 06:00 이에요.
+    const beforeClose = await service.getBoardMe(23, {
+      now: new Date('2026-11-20T05:00:00.000Z'),
+      requestOrigin: 'https://bazaar.sdh.hs.kr',
+    });
+    expect(beforeClose.closesAt).toBe('2026-11-20T06:00:00.000Z');
+  });
+
+  it('주문 QR 주소 설정도 요청 주소도 없으면 500 으로 알린다', async () => {
+    vi.stubEnv('ORDER_QR_WEB_ORIGIN', '');
+
+    const service = await import('../src/services/board.service.js');
+    await expect(
+      service.getBoardMe(23, { now: new Date('2026-12-07T03:00:00.000Z') }),
+    ).rejects.toMatchObject({
+      status: 500,
+      code: 'ORDER_QR_ORIGIN_MISSING',
+    });
   });
 
   it('오늘 결제가 없으면 인기 메뉴 id 는 빈 배열이다', async () => {

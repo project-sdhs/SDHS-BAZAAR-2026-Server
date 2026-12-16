@@ -1,4 +1,5 @@
 import type { RowDataPacket } from 'mysql2';
+import type { PoolConnection } from 'mysql2/promise';
 
 import { getPool } from '../db/pool.js';
 import type { BoothSummary } from '../models/booth-detail.model.js';
@@ -57,7 +58,7 @@ export async function findBoothSummary(
   return row ? toBoothSummary(row, now) : null;
 }
 
-/** 지금 쓰는 주문 QR 코드(`booth_qr_codes.code`). 발급된 QR 이 없으면 null 이에요. */
+/** 지금 쓰는 주문 QR 코드(`booth_qr_codes.code`). 활성 QR 이 없으면 null 이에요. */
 export async function findActiveQrCode(boothId: number): Promise<string | null> {
   const [rows] = await getPool().execute<QrCodeRow[]>(
     `SELECT code
@@ -71,6 +72,40 @@ export async function findActiveQrCode(boothId: number): Promise<string | null> 
   );
 
   return rows[0]?.code ?? null;
+}
+
+/**
+ * 메뉴판 조회 중에 부스 행을 잠가요. (활성 QR 이 없을 때 그 자리에서 하나만 발급하게 — ERD 규칙 28)
+ * 없거나 지운 부스면 false 예요.
+ */
+export async function lockBoothForQr(
+  connection: PoolConnection,
+  boothId: number,
+): Promise<boolean> {
+  const [rows] = await connection.execute<IdRow[]>(
+    `SELECT id FROM booths WHERE id = ? AND deleted_at IS NULL LIMIT 1 FOR UPDATE`,
+    [boothId],
+  );
+
+  return rows.length > 0;
+}
+
+/**
+ * 부스의 활성 QR 을 발급해요. (활성 QR 이 하나도 없는 부스의 메뉴판 조회 때만 써요)
+ *
+ * `issued_by_admin_id` 는 NULL 이에요. 관리자가 발급한 QR 이 아니라 서버가 준비한 QR 이기 때문이에요.
+ * (QR 재발급 · 인쇄는 SRV-34 `POST /admin/booths/{id}/qr`)
+ */
+export async function insertActiveQrCode(
+  connection: PoolConnection,
+  boothId: number,
+  code: string,
+): Promise<void> {
+  await connection.execute(
+    `INSERT INTO booth_qr_codes (booth_id, code)
+     VALUES (?, ?)`,
+    [boothId, code],
+  );
 }
 
 /**

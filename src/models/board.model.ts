@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 import { z } from 'zod';
 
 import type { BoothMenu, BoothSummary } from './booth-detail.model.js';
@@ -59,12 +61,18 @@ export interface BoardMe {
   orderingPaused: boolean;
   /** 주문 정지를 누른 시각 (ISO 8601). 정지 중이 아니면 null 이에요. */
   pausedAt: string | null;
-  /** 오늘(Asia/Seoul) 마감 시각 (ISO 8601, `+09:00`). 오늘 날짜에 부스의 마감 시각을 붙인 값이에요. */
+  /**
+   * 오늘(Asia/Seoul) 마감 시각 (ISO 8601 **UTC**, `...Z`).
+   * 한국 날짜의 오늘 마감 순간을 계산해 그 절대 시각을 UTC 로 직렬화해요. (API 4855~4858행)
+   */
   closesAt: string;
   /** 오늘(Asia/Seoul) 완료 결제에서 가장 많이 팔린 메뉴 id — 최대 2개. 결제가 없으면 빈 배열이에요. */
   popularMenuIds: number[];
-  /** 메뉴판에 띄우는 주문 QR 값 (`<웹 주소>/q/{코드}?src=board`). 발급된 QR 이 없으면 null 이에요. */
-  orderQrValue: string | null;
+  /**
+   * 메뉴판에 띄우는 주문 QR 값 (`<웹 주소>/q/{코드}?src=board`).
+   * BoardMe.required 라서 200 응답에서는 항상 문자열이에요. 활성 QR 이 없으면 서버가 그 자리에서 발급해요.
+   */
+  orderQrValue: string;
 }
 
 /** 메뉴판에 내려주는 인기 메뉴 id 개수 (API 문서 `BoardMe.popularMenuIds` 최대 2개) */
@@ -84,13 +92,18 @@ export function boardOrderQrValue(orderQrOrigin: string, code: string): string {
 /**
  * 오늘 마감 시각 (`closesAt`).
  *
- * 한국 날짜(`YYYY-MM-DD`)에 부스 마감 시각(`HH:mm:ss`, `booths.close_time`)을 붙여 `+09:00` 오프셋을 붙여요.
- * 예: `('2026-12-07', '15:00:00')` → `'2026-12-07T15:00:00+09:00'`
+ * 한국 날짜(`YYYY-MM-DD`)의 마감 순간(`booths.close_time`)을 계산해 **UTC 로 직렬화**해요. (API 4855~4858행)
+ * 예: `('2026-12-07', '15:00:00')` → `'2026-12-07T06:00:00.000Z'` (한국 15:00 = UTC 06:00)
  */
 export function boardClosesAt(seoulDate: string, closeTime: string): string {
   const [hour = '00', minute = '00', second = '00'] = closeTime.split(':');
 
-  return `${seoulDate}T${hour}:${minute}:${second}+09:00`;
+  return new Date(`${seoulDate}T${hour}:${minute}:${second}+09:00`).toISOString();
+}
+
+/** 메뉴판 주문 QR 코드 (영문 · 숫자 10자리, 예: `K7Q2M9X4TB`). */
+export function randomQrCode(): string {
+  return randomBytes(8).toString('hex').slice(0, 10).toUpperCase();
 }
 
 /**

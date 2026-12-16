@@ -1,15 +1,17 @@
 import { getOrderQrOrigin } from '../config/order-qr.js';
+import { withTransaction } from '../db/transaction.js';
 import {
   BOARD_POPULAR_MENU_LIMIT,
   boardClosesAt,
   boardOrderQrValue,
+  randomQrCode,
   type BoardConnectResult,
   type BoardMe,
 } from '../models/board.model.js';
 import * as boardRepository from '../repositories/board.repository.js';
 import * as boothDetailRepository from '../repositories/booth-detail.repository.js';
 import { findBoothOperation } from '../repositories/booth-operation.repository.js';
-import { NotFoundError } from '../utils/http-error.js';
+import { InternalServerError, NotFoundError } from '../utils/http-error.js';
 import { getSeoulDate } from './bazaar-operation.service.js';
 import { connectBoardDevice } from './board-device.service.js';
 
@@ -48,7 +50,7 @@ export async function getBoardMe(boothId: number, options: BoardMeOptions = {}):
   const now = options.now ?? new Date();
   const businessDate = getSeoulDate(now);
 
-  const [booth, menus, operation, qrCode, popularMenuIds] = await Promise.all([
+  const [booth, menus, operation, activeQrCode, popularMenuIds] = await Promise.all([
     boardRepository.findBoothSummary(boothId, now),
     boothDetailRepository.findMenus(boothId),
     findBoothOperation(boothId),
@@ -64,6 +66,17 @@ export async function getBoardMe(boothId: number, options: BoardMeOptions = {}):
   // 배포한 웹 주소(ORDER_QR_WEB_ORIGIN)를 먼저 쓰고, 설정이 없으면 요청이 들어온 주소를 써요.
   const orderQrOrigin = getOrderQrOrigin() ?? options.requestOrigin ?? null;
 
+  if (orderQrOrigin === null) {
+    // 인쇄 QR 은 로컬 IP 로 스캔되지 않아요. 그래서 주문 QR 값은 배포 주소로만 만들어요.
+    throw new InternalServerError({
+      code: 'ORDER_QR_ORIGIN_MISSING',
+      message: '주문 QR 주소(ORDER_QR_WEB_ORIGIN)가 설정되지 않았어요.',
+    });
+  }
+
+  // BoardMe.required: 활성 QR 이 없으면 메뉴판이 QR 을 그릴 수 없어서 그 자리에서 하나 발급해요.
+  const qrCode = activeQrCode ?? (await issueActiveQrCode(boothId));
+
   return {
     booth,
     menus,
@@ -71,7 +84,31 @@ export async function getBoardMe(boothId: number, options: BoardMeOptions = {}):
     pausedAt: operation.pausedAt,
     closesAt: boardClosesAt(businessDate, operation.closeTime),
     popularMenuIds,
-    orderQrValue:
-      qrCode === null || orderQrOrigin === null ? null : boardOrderQrValue(orderQrOrigin, qrCode),
+    orderQrValue: boardOrderQrValue(orderQrOrigin, qrCode),
   };
+}
+
+/**
+ * 활성 QR 이 하나도 없는 부스에 QR 을 하나 발급해요.
+ *
+ * 부스 행을 잠그고 그 안에서 다시 확인해서, 메뉴판이 동시에 여러 번 조회해도 활성 QR 은 하나예요.
+ * (재발급과 같은 규칙 — ERD 규칙 28) 부스가 그사이 지워졌으면 404 NOT_FOUND 예요.
+ */
+async function issueActiveQrCode(boothId: number): Promise<string> {
+  return withTransaction(async (connection) => {
+    if (!(await boardRepository.lockBoothForQr(connection, boothId))) {
+      throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
+    }
+
+    // 잠금을 기다리는 사이 다른 요청이 발급했을 수 있어요.
+    const issued = await boardRepository.findActiveQrCode(boothId);
+    if (issued !== null) {
+      return issued;
+    }
+
+    const code = randomQrCode();
+    await boardRepository.insertActiveQrCode(connection, boothId, code);
+
+    return code;
+  });
 }

@@ -225,9 +225,9 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - `GET /boards/me` — 이 기기에 연결된 부스의 메뉴판 정보예요. API 문서의 `BoardMe` 계약대로 **모든 필드가 필수**예요.
   - `booth` 는 부스 목록(SRV-21)의 부스 모양과 같고, `menus` 는 부스 메뉴(SRV-23)와 같은 모양으로 **판매 중지 메뉴도 함께** 보내요.
   - `orderingPaused` · `pausedAt` 은 부스 운영(SRV-13 · SRV-30)의 주문 정지 상태예요. 정지 시각은 ISO 8601(`pausedAt`)이고, 정지 중이 아니면 `false` · `null` 이에요.
-  - `closesAt` 은 **오늘(Asia/Seoul) 마감 시각**이에요. 오늘 날짜에 부스 마감 시각(`booths.close_time`)을 붙여 `2026-12-07T15:00:00+09:00` 처럼 `+09:00` 오프셋을 붙여요.
+  - `closesAt` 은 **오늘(Asia/Seoul) 마감 시각**이에요. 한국 날짜의 마감 순간을 계산해 **UTC 로 직렬화**해요. (API 4855~4858행 — 예: 한국 2026-12-07 15:00 → `2026-12-07T06:00:00.000Z`)
   - `popularMenuIds` 는 오늘 완료 결제에서 가장 많이 팔린 메뉴 **id 를 최대 2개**예요. (판매 수량 내림차순, 같으면 id 오름차순) 오늘 결제가 없으면 빈 배열이에요.
-  - `orderQrValue` 는 메뉴판에 띄우는 주문 QR 값이에요. 지금 쓰는 QR 코드를 `<웹 주소>/q/{코드}?src=board` 모양으로 만들어요. 발급된 QR 이 없으면 `null` 이에요.
+  - `orderQrValue` 는 메뉴판에 띄우는 주문 QR 값이에요. 지금 쓰는 QR 코드를 `<웹 주소>/q/{코드}?src=board` 모양으로 만들어요. **`BoardMe.required` 라서 200 응답에서는 항상 문자열**이고, 활성 QR 이 하나도 없는 부스는 그 자리에서 QR 을 하나 발급해요. (부스 행을 잠그고 다시 확인해 활성 QR 은 하나 — ERD 규칙 28, 발급 관리자는 `NULL`)
     - 웹 주소는 `.env` 의 `ORDER_QR_WEB_ORIGIN`(배포한 웹 주소)을 써요. 설정이 없으면 요청이 들어온 주소(`<프로토콜>://<호스트>`)를 써요. 예시 도메인을 코드에 박지 않아요.
     - 앱은 이 값을 읽어 코드와 `src=board` 를 꺼내요. (앱 `QrPayload` → `POST /payments` 의 `source: "board"`) QR 인쇄용 `boardQrValue`(SRV-34)도 같은 모양이라 `ORDER_QR_WEB_ORIGIN` 을 함께 쓰면 돼요.
   - 연결한 부스가 그사이 지워졌으면 `404 NOT_FOUND` 예요.
