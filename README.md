@@ -209,6 +209,22 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
   - 페이지는 **(시각, id) 내림차순**이고, `cursor` 는 그 두 값과 출처를 담은 **base64url** 이에요. 같은 밀리초에 원장과 충전 요청이 섞여도 다음 페이지가 빠지거나 겹치지 않아요. cursor 모양 · 값이 틀리면 `400` (`fields.cursor`) 이에요.
   - 쿼리가 틀리면 `400 VALIDATION_FAILED` 이고 `fields` 에 칸별 이유가 붙어요. (예: `fields.type`, `fields.limit`, `fields.cursor`)
 
+### 부스 관리 · 웹 메뉴 (SRV-35)
+
+백오피스 로그인 후 `sid` 쿠키와 허용된 `Origin`, CSRF 토큰을 함께 보내세요. 담당 부스만 수정할 수 있어요.
+
+| 요청                                           | 요청 본문 예시                                                                   | 성공 응답                                          |
+| ---------------------------------------------- | -------------------------------------------------------------------------------- | -------------------------------------------------- |
+| `POST /admin/booths/{id}/menus`                | `{ "name": "타코야끼 6알", "price": 3000 }`                                      | `201` 추가한 메뉴                                  |
+| `PATCH /admin/booths/{id}/menus/{menuId}`      | `{ "price": 2500, "onSale": false }`                                             | `200` 수정한 메뉴                                  |
+| `DELETE /admin/booths/{id}/menus/{menuId}`     | 없음                                                                             | `200` 남은 메뉴 목록 `{ "items": [...] }`          |
+| `POST /admin/booths/{id}/menus/{menuId}/image` | `multipart/form-data`의 `file` 필드에 JPG, PNG, WEBP 중 하나를 최대 5MB까지 첨부 | `200` `{ "imageUrl": "/files/menus/….webp" }`      |
+| `PUT /admin/booths/{id}/menus/order`           | `{ "menuIds": [303, 301, 302] }`                                                 | `200` 변경된 순서의 메뉴 목록 `{ "items": [...] }` |
+
+- 추가할 때는 이름(`name`, 1~30자)과 가격(`price`, 1~100,000 정수)이 필수예요. 설명(`description`, 최대 40자)은 기본값이 `null`, 판매 여부(`onSale`)는 기본값이 `true`예요. 수정할 때는 네 필드 중 하나 이상을 보내세요.
+- 순서를 바꿀 때는 판매 중지 메뉴까지 포함해 부스의 모든 메뉴 ID를 원하는 순서로 한 번씩 보내세요. 중복, 누락, 다른 부스의 ID가 있으면 `400 VALIDATION_FAILED`를 반환해요.
+- 삭제하면 남은 메뉴의 순서를 1부터 다시 매겨요. 부스의 최저가와 메뉴 수는 판매 중인 메뉴만 집계해요.
+
 ### 회원 · 학교 명부 (SRV-36)
 
 백오피스 세션(`sid` 쿠키)이 필요해요. 쿠키가 없거나 세션이 만료 · 막힌 계정이면 `401 UNAUTHORIZED`, `POST` 는 Origin · `X-CSRF-Token` 까지 확인해요. (SRV-06) `GET /admin/classes` 는 **관리자 · 선생님만** 볼 수 있고 (반장은 `403 NOT_ADMIN`), 회원 목록 · CSV · 일괄 확인은 **반장도 자기 반에 한해** 할 수 있어요. 다른 반을 콕 집어 물으면 `403 FORBIDDEN` 이에요.

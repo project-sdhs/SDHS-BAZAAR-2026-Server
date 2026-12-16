@@ -7,7 +7,7 @@ import type { AuditAction, AuditActor } from '../models/audit-log.model.js';
 import type { BoothMenu } from '../models/booth-detail.model.js';
 import { getSeoulDate } from '../services/bazaar-operation.service.js';
 import { computeBoothStatus } from '../services/booth-operation.service.js';
-import { NotFoundError } from '../utils/http-error.js';
+import { BadRequestError, NotFoundError } from '../utils/http-error.js';
 import { insertAuditLog } from './audit-log.repository.js';
 import { findBoothOperation } from './booth-operation.repository.js';
 
@@ -326,8 +326,8 @@ interface MenuSnapshotRow extends RowDataPacket {
   image_url: string | null;
 }
 
-export async function readMenuSnapshot(boothId: number) {
-  const [rows] = await getPool().execute<MenuSnapshotRow[]>(
+export async function readMenuSnapshot(boothId: number, connection?: PoolConnection) {
+  const [rows] = await (connection ?? getPool()).execute<MenuSnapshotRow[]>(
     `SELECT b.min_price, b.menu_count, m.id, m.name, m.description,
             m.price, m.on_sale, m.sort_order, m.image_url
      FROM booths b
@@ -357,4 +357,62 @@ export async function readMenuSnapshot(boothId: number) {
     menuCount: booth.menu_count,
     menus,
   };
+}
+
+export function changeMenuList(
+  boothId: number,
+  change: { deleteId: number } | { menuIds: number[] },
+  operator: Operator,
+) {
+  return withTransaction(async (connection) => {
+    await requireBooth(boothId, connection);
+    const { menus } = await readMenuSnapshot(boothId, connection);
+    const byId = new Map(menus.map((menu) => [menu.id, menu]));
+    let ids: number[];
+    if ('deleteId' in change) {
+      const before = byId.get(change.deleteId);
+      if (!before) throw new NotFoundError({ message: '메뉴를 찾을 수 없어요.' });
+      await connection.execute(
+        'UPDATE menus SET deleted_at=CURRENT_TIMESTAMP(3) WHERE booth_id=? AND id=? AND deleted_at IS NULL',
+        [boothId, before.id],
+      );
+      await updateMenuStats(connection, boothId);
+      await insertAuditLog(connection, {
+        ...operator,
+        action: 'menu.delete',
+        target: { type: 'menus', id: before.id },
+        boothId,
+        before,
+      });
+      ids = menus.map((m) => m.id).filter((id) => id !== before.id);
+    } else {
+      ids = change.menuIds;
+      if (
+        ids.length !== menus.length ||
+        new Set(ids).size !== menus.length ||
+        ids.some((id) => !byId.has(id))
+      ) {
+        throw new BadRequestError({
+          fields: { menuIds: '해당 부스의 모든 메뉴를 한 번씩 지정해 주세요.' },
+        });
+      }
+      await insertAuditLog(connection, {
+        ...operator,
+        action: 'menu.reorder',
+        target: { type: 'booths', id: boothId },
+        boothId,
+        before: { menuIds: menus.map((m) => m.id) },
+        after: { menuIds: ids },
+      });
+    }
+    for (const [index, id] of ids.entries()) {
+      if (byId.get(id)?.sortOrder !== index + 1) {
+        await connection.execute(
+          'UPDATE menus SET sort_order=? WHERE booth_id=? AND id=? AND deleted_at IS NULL',
+          [index + 1, boothId, id],
+        );
+      }
+    }
+    return readMenuSnapshot(boothId, connection);
+  });
 }

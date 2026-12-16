@@ -8,7 +8,7 @@ import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
 import { boothMapRouter } from './booth-map.routes.js';
-import { boothOpsRouter } from './booth-ops.routes.js';
+import { adminMenuRouter, boothOpsRouter } from './booth-ops.routes.js';
 import { boothPopularRouter } from './booth-popular.routes.js';
 import { boothRouter } from './booth.routes.js';
 import { chargeRouter } from './charge.routes.js';
@@ -49,6 +49,7 @@ router.use('/booths', boothMapRouter);
 
 // 부스 운영 · 메뉴 관리 · 결제 내역 (SRV-30)
 router.use('/booths', boothOpsRouter);
+router.use('/admin/booths', adminMenuRouter);
 
 // 부스 상세 · 메뉴 (SRV-23)
 // `:id` 가 숫자가 아니면 상세 라우터가 `next('route')` 로 넘기므로, `/booths/map` 같은
