@@ -272,7 +272,28 @@ export async function findDetailById(
   };
 }
 
-/** 앱에 공개하는 부스인지 확인해 그 id 를 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요. */
+/**
+ * 앱에 보여 줄 부스 요약 (QR 결제 화면의 `booth` · SRV-28).
+ * 부스 상세와 같은 조회에서 운영진만 빼고 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요.
+ */
+export async function findSummaryById(boothId: number): Promise<BoothSummary | null> {
+  const [rows] = await getPool().execute<BoothDetailRow[]>(
+    `${SELECT_BOOTH}
+     WHERE b.id = ?
+       AND b.deleted_at IS NULL
+       AND b.hidden = FALSE
+     LIMIT 1`,
+    [boothId],
+  );
+
+  const row = rows[0];
+
+  return row ? toBoothSummary(row, new Date()) : null;
+}
+
+/**
+ * 앱에 보여 주는 부스인지 확인해 그 id 를 돌려줘요. 숨김 · 삭제 · 없는 부스면 null 이에요.
+ */
 export async function findVisibleBoothId(boothId: number): Promise<number | null> {
   const [rows] = await getPool().execute<IdRow[]>(
     `SELECT id
