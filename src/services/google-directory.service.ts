@@ -51,6 +51,7 @@ async function directoryToken() {
 
 export async function readDirectory(groups: GoogleGroup[]) {
   const token = await directoryToken();
+  let skippedNestedGroups = 0;
   const memberships = new Map<string, GoogleGroup[]>();
   for (const group of groups) {
     const url = new URL(
@@ -67,6 +68,7 @@ export async function readDirectory(groups: GoogleGroup[]) {
       if (!response.ok) throw new Error('Directory lookup failed');
       const page = pageSchema.parse(await response.json());
       for (const member of page.members ?? []) {
+        if (member.type === 'GROUP') skippedNestedGroups++;
         if (member.type !== 'USER' || (member.status && member.status !== 'ACTIVE')) continue;
         const email = member.email.toLowerCase();
         if (isSchoolEmail(email)) emails.add(email);
@@ -80,5 +82,5 @@ export async function readDirectory(groups: GoogleGroup[]) {
       memberships.set(email, [...(memberships.get(email) ?? []), group]);
     }
   }
-  return memberships;
+  return { memberships, skippedNestedGroups };
 }

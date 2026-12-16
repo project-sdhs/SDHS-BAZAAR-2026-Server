@@ -1,5 +1,7 @@
 import type { ResultSetHeader, RowDataPacket } from 'mysql2';
 
+import { withTransaction } from '../db/transaction.js';
+import { lockSettingsRow } from '../repositories/admin-settings.repository.js';
 import { getPool } from '../db/pool.js';
 import type { AdminAccount } from '../models/admin-account.model.js';
 import type { GoogleGroupSyncRun } from '../models/google-group-sync-run.model.js';
@@ -20,6 +22,8 @@ function present(run: GoogleGroupSyncRun, name: string | null) {
     startedBy: { adminId: run.startedByAdminId, name },
     errorMessage: run.errorMessage,
     counts: { ...emptySummary().counts, ...summary?.counts },
+    perGroup: summary?.perGroup ?? [],
+    skippedNestedGroups: summary?.skippedNestedGroups ?? 0,
     conflicts: summary?.conflicts ?? [],
   };
 }
@@ -36,58 +40,50 @@ export async function syncMembers(admin: AdminAccount) {
   if (!groups.length || groups.some((g) => g.groupType === 'class' && g.classId === null)) {
     throw new BadRequestError({ message: 'Google 그룹 연결 설정을 확인해 주세요.' });
   }
-  const db = await getPool().getConnection();
-  let locked = false;
-  let runId: number;
-  try {
-    const [locks] = await db.query<(RowDataPacket & { acquired: number })[]>(
-      "SELECT GET_LOCK(CONCAT('sync:', SHA1(DATABASE())), 0) AS acquired",
-    );
-    if (locks[0].acquired !== 1) throw new ConflictError({ message: '이미 동기화 중이에요.' });
-    locked = true;
-    // 이전 프로세스가 중단되면 연결 잠금은 풀리고 실행 기록만 남아요.
+  const runId = await withTransaction(async (db) => {
+    await lockSettingsRow(db);
     await db.execute(`UPDATE google_group_sync_runs SET status='failed', finished_at=NOW(3),
-      error_message='이전 실행이 중단됐어요.' WHERE status='running' AND deleted_at IS NULL`);
+      error_message='동기화 시간이 초과됐어요.' WHERE status='running' AND deleted_at IS NULL
+      AND created_at < NOW(3) - INTERVAL 10 MINUTE`);
+    const [running] = await db.query<RowDataPacket[]>(
+      "SELECT id FROM google_group_sync_runs WHERE status='running' AND deleted_at IS NULL LIMIT 1 FOR UPDATE",
+    );
+    if (running.length) return null;
     const [result] = await db.execute<ResultSetHeader>(
       'INSERT INTO google_group_sync_runs (started_by_admin_id) VALUES (?)',
       [admin.id],
     );
-    runId = result.insertId;
-    try {
-      const memberships = await readDirectory(groups).catch(() => {
-        throw new HttpError(502, 'GROUP_SYNC_FAILED', 'Google 그룹을 불러오지 못했어요.');
-      });
-      await db.beginTransaction();
-      const summary = await applyRoster(db, runId, groups, memberships);
-      await db.execute(
+    return result.insertId;
+  });
+  if (runId === null) throw new ConflictError({ message: '이미 동기화 중이에요.' });
+  try {
+    const { memberships, skippedNestedGroups } = await readDirectory(groups).catch(() => {
+      throw new HttpError(502, 'GROUP_SYNC_FAILED', 'Google 그룹을 불러오지 못했어요.');
+    });
+    await withTransaction(async (db) => {
+      const summary = await applyRoster(db, runId, groups, memberships, skippedNestedGroups);
+      const [finished] = await db.execute<ResultSetHeader>(
         `UPDATE google_group_sync_runs SET status='succeeded', finished_at=NOW(3),
-        result_summary=? WHERE id=?`,
+        result_summary=? WHERE id=? AND status='running' AND deleted_at IS NULL`,
         [JSON.stringify(summary), runId],
       );
+      if (finished.affectedRows !== 1)
+        throw new ConflictError({ message: '이미 종료된 동기화예요.' });
       await insertAuditLog(db, {
         actor: { type: 'admin_account', adminId: admin.id, role: admin.role },
         action: 'google_sync.run',
         target: { type: 'google_group_sync_runs', id: runId },
         after: summary.counts,
       });
-      await db.commit();
-    } catch (error) {
-      await db.rollback();
-      const message = error instanceof HttpError ? error.message : '학교 명부 저장에 실패했어요.';
-      await db.execute(
-        `UPDATE google_group_sync_runs SET status='failed', finished_at=NOW(3),
+    });
+  } catch (error) {
+    const message = error instanceof HttpError ? error.message : '학교 명부 저장에 실패했어요.';
+    await getPool().execute(
+      `UPDATE google_group_sync_runs SET status='failed', finished_at=NOW(3),
         error_message=? WHERE id=? AND status='running'`,
-        [message, runId],
-      );
-      throw error;
-    }
-  } finally {
-    try {
-      if (locked) await db.query("SELECT RELEASE_LOCK(CONCAT('sync:', SHA1(DATABASE())))");
-      db.release();
-    } catch {
-      db.destroy();
-    }
+      [message, runId],
+    );
+    throw error;
   }
   const run = await findById(runId);
   if (!run) throw new Error('동기화 실행 기록을 찾을 수 없어요.');
