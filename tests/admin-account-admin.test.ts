@@ -28,7 +28,6 @@ vi.mock('../src/repositories/admin-account.repository.js', () => accounts);
 
 const adminRepo = vi.hoisted(() => ({
   findAllAdmins: vi.fn(),
-  findBoothIdsByAdminIds: vi.fn(),
   findAdminById: vi.fn(),
   findAdminIdByEmail: vi.fn(),
   findAdminIdByUserId: vi.fn(),
@@ -192,16 +191,6 @@ describe('SRV-43 관리자 계정 관리', () => {
           .map(rowOf),
       ),
     );
-    adminRepo.findBoothIdsByAdminIds.mockImplementation((ids: number[]) => {
-      const map = new Map<number, number[]>();
-      for (const id of ids) {
-        const admin = store.get(id);
-        if (admin) {
-          map.set(id, [...admin.boothIds]);
-        }
-      }
-      return Promise.resolve(map);
-    });
     adminRepo.findAdminById.mockImplementation((id: number) => {
       const found = store.get(id);
       return Promise.resolve(found && !found.deleted ? rowOf(found) : null);
@@ -212,13 +201,15 @@ describe('SRV-43 관리자 계정 관리', () => {
       );
       return Promise.resolve(found?.id ?? null);
     });
-    adminRepo.findAdminIdByUserId.mockImplementation((userId: number, excludeId: number | null) => {
-      const found = [...store.values()].find(
-        (admin) => !admin.deleted && admin.userId === userId && admin.id !== excludeId,
-      );
-      return Promise.resolve(found?.id ?? null);
-    });
-    adminRepo.countAliveUsers.mockImplementation((ids: number[]) =>
+    adminRepo.findAdminIdByUserId.mockImplementation(
+      (_connection: unknown, userId: number, excludeId: number | null) => {
+        const found = [...store.values()].find(
+          (admin) => !admin.deleted && admin.userId === userId && admin.id !== excludeId,
+        );
+        return Promise.resolve(found?.id ?? null);
+      },
+    );
+    adminRepo.countAliveUsers.mockImplementation((_connection: unknown, ids: number[]) =>
       Promise.resolve(ids.filter((id) => id === 1042).length),
     );
     adminRepo.countAliveBooths.mockImplementation((ids: number[]) =>
@@ -328,7 +319,8 @@ describe('SRV-43 관리자 계정 관리', () => {
       expect(list.items[1]).toMatchObject({
         id: 7,
         role: 'teacher',
-        scope: { all: false, boothIds: [23, 24], canReviewPayments: true, canReviewCharges: false },
+        // 응답의 scope 는 GET /admin/me 와 같은 실제 권한이에요. (선생님은 범위 · 검토 권한이 전체)
+        scope: { all: true, boothIds: [], canReviewPayments: true, canReviewCharges: true },
       });
     });
 
@@ -355,7 +347,6 @@ describe('SRV-43 관리자 계정 관리', () => {
         email: 'New.Admin@Example.com',
         name: '박도현',
         role: 'admin',
-        scope: { all: false, canReviewPayments: false, canReviewCharges: false },
       });
 
       expect(res.status).toBe(201);
@@ -371,7 +362,22 @@ describe('SRV-43 관리자 계정 관리', () => {
       );
     });
 
-    it('선생님은 담당 부스를 함께 지정할 수 있다', async () => {
+    it('전체 범위 · 검토 권한을 끄는 값은 저장하지 않고 400 VALIDATION_FAILED', async () => {
+      const res = await write('post', '/admin/admins', {
+        email: 'off@example.com',
+        role: 'admin',
+        scope: { all: false, canReviewPayments: false, canReviewCharges: false },
+      });
+
+      expect(res.status).toBe(400);
+      expect(body<ErrorBody>(res).code).toBe('VALIDATION_FAILED');
+      expect(body<ErrorBody>(res).fields).toHaveProperty('scope.all');
+      expect(body<ErrorBody>(res).fields).toHaveProperty('scope.canReviewPayments');
+      expect(body<ErrorBody>(res).fields).toHaveProperty('scope.canReviewCharges');
+      expect(adminRepo.insertAdmin).not.toHaveBeenCalled();
+    });
+
+    it('선생님은 담당 부스를 저장하고, 응답 scope 는 실제 권한(전체)을 나타낸다', async () => {
       const res = await write('post', '/admin/admins', {
         email: 'teacher2@example.com',
         role: 'teacher',
@@ -379,12 +385,15 @@ describe('SRV-43 관리자 계정 관리', () => {
       });
 
       expect(res.status).toBe(201);
+      // 선생님은 모든 부스를 담당하므로 응답 scope 는 all: true · boothIds: [] 예요. (SRV-10)
       expect(body<AdminAccountSummary>(res).scope).toEqual({
-        all: false,
-        boothIds: [23, 24],
-        canReviewPayments: false,
+        all: true,
+        boothIds: [],
+        canReviewPayments: true,
         canReviewCharges: true,
       });
+      // 보낸 담당 부스는 중복을 빼고 정리해 저장해요. (관리 기록에 남아요)
+      expect(adminRepo.replaceAdminBooths).toHaveBeenCalledWith({}, expect.any(Number), [23, 24]);
     });
 
     it('이미 쓰는 이메일이면 409 CONFLICT', async () => {
@@ -398,40 +407,44 @@ describe('SRV-43 관리자 계정 관리', () => {
       expect(adminRepo.insertAdmin).not.toHaveBeenCalled();
     });
 
-    it('반장 계정은 앱 회원(userId)이 없으면 400 이고 담당 부스는 지정할 수 없다', async () => {
-      const missingUser = await write('post', '/admin/admins', {
-        email: 'leader@example.com',
-        role: 'class_leader',
-      });
-
-      expect(missingUser.status).toBe(400);
-      expect(body<ErrorBody>(missingUser).fields).toHaveProperty('userId');
-
-      const withBooths = await write('post', '/admin/admins', {
-        email: 'leader@example.com',
-        role: 'class_leader',
-        userId: 1042,
-        scope: { boothIds: [23] },
-      });
-
-      expect(withBooths.status).toBe(400);
-      expect(body<ErrorBody>(withBooths).fields).toHaveProperty('scope.boothIds');
-    });
-
-    it('반장 계정은 앱 회원을 연결해 만들고 담당 범위는 비어 있다', async () => {
+    it('반장 계정은 이 API 에서 만들 수 없다 (400 VALIDATION_FAILED, fields.role)', async () => {
       const res = await write('post', '/admin/admins', {
         email: 'leader@example.com',
         role: 'class_leader',
         userId: 1042,
       });
 
-      expect(res.status).toBe(201);
-      expect(body<AdminAccountSummary>(res).scope).toEqual({
-        all: false,
-        boothIds: [],
-        canReviewPayments: false,
-        canReviewCharges: false,
+      expect(res.status).toBe(400);
+      expect(body<ErrorBody>(res).code).toBe('VALIDATION_FAILED');
+      expect(body<ErrorBody>(res).fields).toHaveProperty('role');
+      expect(adminRepo.insertAdmin).not.toHaveBeenCalled();
+    });
+
+    it('앱 회원 연결은 역할과 상관없이 살아 있는 회원 하나에만 붙는다', async () => {
+      const first = await write('post', '/admin/admins', {
+        email: 'teacher4@example.com',
+        role: 'teacher',
+        userId: 1042,
       });
+      expect(first.status).toBe(201);
+
+      // 같은 회원을 다른 계정에 또 연결할 수 없어요. (사용자당 살아 있는 계정 하나)
+      const duplicate = await write('post', '/admin/admins', {
+        email: 'teacher5@example.com',
+        role: 'teacher',
+        userId: 1042,
+      });
+      expect(duplicate.status).toBe(409);
+      expect(body<ErrorBody>(duplicate).code).toBe('CONFLICT');
+
+      // 없거나 탈퇴한 회원은 검증 오류예요. (외래 키 오류 500 이 아니라)
+      const missing = await write('post', '/admin/admins', {
+        email: 'teacher6@example.com',
+        role: 'admin',
+        userId: 9_999_999,
+      });
+      expect(missing.status).toBe(400);
+      expect(body<ErrorBody>(missing).fields).toHaveProperty('userId');
     });
 
     it('없거나 지운 부스를 담당으로 넣으면 400 VALIDATION_FAILED (fields.scope.boothIds)', async () => {
@@ -468,13 +481,54 @@ describe('SRV-43 관리자 계정 관리', () => {
         id: 7,
         name: '김민정 선생님',
         role: 'teacher',
-        scope: { boothIds: [24] },
+        // 응답 scope 는 실제 권한(선생님 = 전체)이고, 저장 매핑은 [24] 로 교체했어요.
+        scope: { all: true, boothIds: [] },
       });
       expect(adminRepo.replaceAdminBooths).toHaveBeenCalledWith({}, 7, [24]);
-      expect(audit.insertAuditLog).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ action: 'admin_account.update' }),
+
+      // 관리 기록의 before · after 에는 바꾸기 전 · 후 담당 부스가 각각 남아요. (ERD 규칙 9)
+      const [, entry] = audit.insertAuditLog.mock.calls.at(-1) as [
+        unknown,
+        {
+          action: string;
+          before: { scope: { boothIds: number[] } };
+          after: { scope: { boothIds: number[] } };
+        },
+      ];
+      expect(entry.action).toBe('admin_account.update');
+      expect(entry.before.scope.boothIds).toEqual([23, 24]);
+      expect(entry.after.scope.boothIds).toEqual([24]);
+    });
+
+    it('반장 역할로는 바꿀 수 없다 (400 VALIDATION_FAILED, fields.role)', async () => {
+      const res = await write('patch', '/admin/admins/7', { role: 'class_leader' });
+
+      expect(res.status).toBe(400);
+      expect(body<ErrorBody>(res).code).toBe('VALIDATION_FAILED');
+      expect(body<ErrorBody>(res).fields).toHaveProperty('role');
+      expect(adminRepo.updateAdmin).not.toHaveBeenCalled();
+    });
+
+    it('반장 계정의 역할은 이 API 에서 바꾸지 않는다 (400)', async () => {
+      store.set(
+        8,
+        storedAdmin({
+          id: 8,
+          email: 'leader@example.com',
+          name: '이재원',
+          role: 'class_leader',
+          scopeAll: false,
+          canReviewPayments: false,
+          canReviewCharges: false,
+          userId: 1042,
+        }),
       );
+
+      const res = await write('patch', '/admin/admins/8', { role: 'teacher' });
+
+      expect(res.status).toBe(400);
+      expect(body<ErrorBody>(res).fields).toHaveProperty('role');
+      expect(adminRepo.updateAdmin).not.toHaveBeenCalled();
     });
 
     it('없는 계정이면 404 NOT_FOUND', async () => {
@@ -508,10 +562,24 @@ describe('SRV-43 관리자 계정 관리', () => {
       expect(adminRepo.softDeleteAdmin).toHaveBeenCalledWith({}, 7);
       expect(adminRepo.clearAdminScopeMappings).toHaveBeenCalledWith({}, 7);
       expect(sessions.deleteAllAdminSessions).toHaveBeenCalledWith(7);
-      expect(audit.insertAuditLog).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ action: 'admin_account.delete' }),
-      );
+      // 지우기 전에 읽은 담당 부스가 관리 기록 before 에 남아요. (ERD 규칙 9)
+      const [, entry] = audit.insertAuditLog.mock.calls.at(-1) as [
+        unknown,
+        { action: string; before: { scope: { boothIds: number[] } } },
+      ];
+      expect(entry.action).toBe('admin_account.delete');
+      expect(entry.before.scope.boothIds).toEqual([23, 24]);
+    });
+
+    it('커밋 뒤 세션 정리가 실패해도 삭제 응답은 204 고, 세션 정리를 다시 시도한다', async () => {
+      sessions.deleteAllAdminSessions.mockRejectedValue(new Error('Redis 연결 실패'));
+
+      const res = await write('delete', '/admin/admins/7');
+
+      // 삭제는 이미 커밋됐으니 실패(500)로 바꾸지 않아요.
+      expect(res.status).toBe(204);
+      expect(adminRepo.softDeleteAdmin).toHaveBeenCalledWith({}, 7);
+      expect(sessions.deleteAllAdminSessions).toHaveBeenCalledTimes(2);
     });
 
     it('자기 계정은 지울 수 없다 (409)', async () => {

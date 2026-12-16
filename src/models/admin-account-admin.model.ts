@@ -24,11 +24,12 @@ const idList = z
 /**
  * 담당 범위 (AdminScope). 보낸 값만 바꿔요.
  *
- * - `all`: 전체 부스 · 반. 관리자(admin)면 항상 true 예요. (서버 규칙 45)
+ * - `all`: 전체 부스 · 반. 관리자(admin) · 선생님(teacher)이면 항상 true 예요. (SRV-10)
  * - `boothIds`: 담당 부스 id 집합. 보내면 **통째로 교체**해요. (빠진 부스는 범위에서 빼요)
- * - `canReviewPayments` · `canReviewCharges`: 결제 · 입금 검토 권한. 관리자면 항상 true 예요.
+ * - `canReviewPayments` · `canReviewCharges`: 결제 · 입금 검토 권한. 관리자 · 선생님이면 항상 true 예요.
  *
- * 반장(class_leader) 계정은 담당 범위를 저장하지 않아요. 범위는 그 사람의 앱 반장 지정에서
+ * 이 API 는 관리자 · 선생님 계정만 다루므로, 전체 범위 · 검토 권한을 끄는 `false` 는 받지 않아요.
+ * 반장(class_leader) 계정은 반장 지정(SRV-38)에서 만들어요. 범위는 그 사람의 반장 플래그에서
  * 계산되기 때문이에요. (ERD `admin_account_booths` 주석 · 서버 규칙 45)
  */
 export const adminScopeBody = z.object({
@@ -58,28 +59,31 @@ const adminName = z
   .min(1, 'name 은 1자 이상이어야 해요.')
   .max(20, 'name 은 20자까지 쓸 수 있어요.');
 
+/**
+ * 이 API 가 다루는 역할 — 관리자와 선생님이에요.
+ *
+ * 반장(class_leader) 계정은 반장 지정(SRV-38) 트랜잭션에서만 만들고 바꿔요.
+ * (ERD 규칙 31 · 45, WEB-32 "반장 계정은 반장 지정으로") 그래서 여기서는 보내면 400 이에요.
+ */
+const adminAccountRole = z.enum(['admin', 'teacher'], {
+  error: 'role 은 admin · teacher 중 하나예요. 반장 계정은 반장 지정에서 만들어요.',
+});
+
 /** POST /admin/admins 본문 */
-export const createAdminAccountBody = z
-  .object(
-    {
-      email: adminEmail,
-      name: adminName.nullish(),
-      role: z.enum(['admin', 'teacher', 'class_leader'], {
-        error: 'role 은 admin · teacher · class_leader 중 하나예요.',
-      }),
-      scope: adminScopeBody.optional(),
-      /**
-       * 같은 사람의 앱 계정 id. 반장(class_leader) 계정은 **필수**예요.
-       * (웹 반장 권한은 이 사용자의 반장 지정에서 계산해요 — 서버 규칙 45)
-       */
-      userId: z.number().int().positive({ error: 'userId 는 1 이상의 정수예요.' }).nullish(),
-    },
-    { error: '요청 본문은 JSON 객체로 보내 주세요.' },
-  )
-  .refine((body) => body.role !== 'class_leader' || body.userId != null, {
-    path: ['userId'],
-    message: '반장 계정은 앱 회원(userId)을 연결해야 해요.',
-  });
+export const createAdminAccountBody = z.object(
+  {
+    email: adminEmail,
+    name: adminName.nullish(),
+    role: adminAccountRole,
+    scope: adminScopeBody.optional(),
+    /**
+     * 같은 사람의 앱 계정 id. 역할과 상관없이 살아 있는 회원이면서 다른 계정에 연결되지 않았어야 해요.
+     * (사용자당 살아 있는 백오피스 계정 하나 — ERD 규칙 45)
+     */
+    userId: z.number().int().positive({ error: 'userId 는 1 이상의 정수예요.' }).nullish(),
+  },
+  { error: '요청 본문은 JSON 객체로 보내 주세요.' },
+);
 
 export type CreateAdminAccountBody = z.output<typeof createAdminAccountBody>;
 
@@ -89,11 +93,7 @@ export const updateAdminAccountBody = z
     {
       email: adminEmail.optional(),
       name: adminName.nullish(),
-      role: z
-        .enum(['admin', 'teacher', 'class_leader'], {
-          error: 'role 은 admin · teacher · class_leader 중 하나예요.',
-        })
-        .optional(),
+      role: adminAccountRole.optional(),
       scope: adminScopeBody.optional(),
       userId: z.number().int().positive({ error: 'userId 는 1 이상의 정수예요.' }).nullish(),
     },

@@ -14,13 +14,16 @@ import {
 /**
  * SRV-43: 관리자 계정 관리 (실제 MySQL 8)
  *
- * 이메일 중복, 담당 범위 집합 교체, 마지막 관리자 보호, 계정 삭제의 매핑 정리는
- * 진짜 DB 에서만 확인할 수 있어요. 만든 행은 테스트 끝에 지워요.
+ * 이메일 중복, 앱 회원 연결(사용자당 계정 하나), 담당 범위 집합 교체와 관리 기록의 이전 값,
+ * 응답 scope 의 실제 권한 계산, 마지막 관리자 보호, 계정 삭제의 매핑 정리를 진짜 DB 에서 확인해요.
+ * 만든 행은 테스트 끝에 지워요.
  */
 
 const createdAdmins: number[] = [];
 const createdUsers: number[] = [];
 const createdBooths: number[] = [];
+const createdClasses: number[] = [];
+const createdMembers: number[] = [];
 
 /** 서비스에 넘기는 "로그인한 관리자" (테스트가 만든 관리자 계정) */
 function operatorOf(admin: AdminAccount) {
@@ -82,27 +85,58 @@ async function createAdminRow(overrides: Record<string, unknown> = {}): Promise<
   };
 }
 
-async function createBooth(): Promise<number> {
+async function createBooth(classId: number | null = null): Promise<number> {
   const id = await insert('booths', {
     name: '타코야끼',
     open_time: '10:00:00',
     close_time: '15:00:00',
     booth_code: String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0'),
+    ...(classId === null ? {} : { class_id: classId }),
   });
   createdBooths.push(id);
 
   return id;
 }
 
-async function createUser(): Promise<number> {
+async function createUser(schoolMemberId: number | null = null): Promise<number> {
   const id = await insert('users', {
     auth_provider: 'google',
     auth_subject: uniqueEmail('sub'),
     name: '이재원',
+    ...(schoolMemberId === null ? {} : { school_member_id: schoolMemberId }),
   });
   createdUsers.push(id);
 
   return id;
+}
+
+/** 반장 회원 (반장 플래그가 켜진 학교 명부 + 앱 회원) */
+async function createClassLeaderUser(): Promise<{
+  userId: number;
+  classId: number;
+  boothId: number;
+}> {
+  sequence += 1;
+  const classId = await insert('classes', {
+    grade: 2,
+    class_no: (sequence % 30) + 1,
+  });
+  createdClasses.push(classId);
+
+  const memberId = await insert('school_members', {
+    email: uniqueEmail('leader-member'),
+    name: '이재원',
+    member_type: 'student',
+    class_id: classId,
+    is_class_leader: 1,
+    source: 'manual',
+  });
+  createdMembers.push(memberId);
+
+  const userId = await createUser(memberId);
+  const boothId = await createBooth(classId);
+
+  return { userId, classId, boothId };
 }
 
 async function aliveBoothIds(adminId: number): Promise<number[]> {
@@ -125,6 +159,50 @@ async function auditActionsOf(adminId: number): Promise<string[]> {
   );
 
   return rows.map((row) => row.action);
+}
+
+interface AuditSnapshot {
+  scope: {
+    all: boolean;
+    boothIds: number[];
+    canReviewPayments: boolean;
+    canReviewCharges: boolean;
+  };
+}
+
+/** 계정의 관리 기록 (마지막 한 건) — before · after 값 */
+async function lastAuditOf(
+  adminId: number,
+  action: string,
+): Promise<{ before: AuditSnapshot | null; after: AuditSnapshot | null }> {
+  const [rows] = await getPool().execute<
+    (RowDataPacket & {
+      before_value: string | AuditSnapshot | null;
+      after_value: string | AuditSnapshot | null;
+    })[]
+  >(
+    `SELECT before_value, after_value FROM audit_logs
+     WHERE target_type = 'admin_accounts' AND target_id = ? AND action = ?
+     ORDER BY id DESC
+     LIMIT 1`,
+    [adminId, action],
+  );
+
+  const row = rows[0];
+
+  return {
+    before: toSnapshot(row?.before_value),
+    after: toSnapshot(row?.after_value),
+  };
+}
+
+/** JSON 칼럼은 mysql2 가 객체로 돌려줘요. 문자열이면 풀어서 봐요. */
+function toSnapshot(value: string | AuditSnapshot | null | undefined): AuditSnapshot | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+
+  return typeof value === 'string' ? (JSON.parse(value) as AuditSnapshot) : value;
 }
 
 describe('admin-account-admin.service (실제 DB)', () => {
@@ -178,6 +256,17 @@ describe('admin-account-admin.service (실제 DB)', () => {
       );
       await getPool().query(`DELETE FROM users WHERE id IN (${placeholders})`, createdUsers);
     }
+    if (createdMembers.length > 0) {
+      const placeholders = createdMembers.map(() => '?').join(', ');
+      await getPool().query(
+        `DELETE FROM school_members WHERE id IN (${placeholders})`,
+        createdMembers,
+      );
+    }
+    if (createdClasses.length > 0) {
+      const placeholders = createdClasses.map(() => '?').join(', ');
+      await getPool().query(`DELETE FROM classes WHERE id IN (${placeholders})`, createdClasses);
+    }
     await getPool().query('DELETE FROM audit_logs WHERE target_type = ? AND target_id = ?', [
       'admin_accounts',
       operator.id,
@@ -189,7 +278,7 @@ describe('admin-account-admin.service (실제 DB)', () => {
 
   it('관리자로 추가하면 범위 · 검토 권한이 항상 전체이고 관리 기록이 남는다', async () => {
     const created = await createAdminAccount(
-      { email: uniqueEmail('new-admin'), name: '박도현', role: 'admin', scope: { all: false } },
+      { email: uniqueEmail('new-admin'), name: '박도현', role: 'admin', scope: { all: true } },
       { operator: operatorOf(operator) },
     );
 
@@ -207,7 +296,7 @@ describe('admin-account-admin.service (실제 DB)', () => {
     expect(await auditActionsOf(created.id)).toEqual(['admin_account.create']);
   });
 
-  it('선생님의 담당 부스는 집합을 통째로 교체한다 (빠진 부스는 지우고 새 부스는 넣는다)', async () => {
+  it('선생님의 담당 부스는 집합을 통째로 교체하고, 관리 기록에 이전 · 이후 값이 각각 남는다', async () => {
     const first = await createBooth();
     const second = await createBooth();
 
@@ -219,14 +308,27 @@ describe('admin-account-admin.service (실제 DB)', () => {
 
     expect(await aliveBoothIds(created.id)).toEqual([first, second].sort((a, b) => a - b));
 
+    // 응답 scope 는 실제 권한(선생님 = 전체)이에요.
+    expect(created.scope).toEqual({
+      all: true,
+      boothIds: [],
+      canReviewPayments: true,
+      canReviewCharges: true,
+    });
+
     const updated = await updateAdminAccount(
       created.id,
       { scope: { boothIds: [second] } },
       { operator: operatorOf(operator) },
     );
 
-    expect(updated.scope.boothIds).toEqual([second]);
+    expect(updated.scope.boothIds).toEqual([]);
     expect(await aliveBoothIds(created.id)).toEqual([second]);
+
+    // 관리 기록의 before 에는 바꾸기 전 담당 부스, after 에는 바꾼 뒤 담당 부스가 남아요. (ERD 규칙 9)
+    const { before, after } = await lastAuditOf(created.id, 'admin_account.update');
+    expect(before?.scope.boothIds).toEqual([first, second].sort((a, b) => a - b));
+    expect(after?.scope.boothIds).toEqual([second]);
 
     // 뺀 부스의 매핑 행은 지우지 않고 soft delete 해요. (이력)
     const [rows] = await getPool().execute<
@@ -254,49 +356,102 @@ describe('admin-account-admin.service (실제 DB)', () => {
     ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
   });
 
-  it('반장 계정은 앱 회원이 필수이고 담당 범위는 저장하지 않는다', async () => {
+  it('반장 계정은 이 API 로 만들 수 없다 (400 VALIDATION_FAILED)', async () => {
     const userId = await createUser();
-
-    const created = await createAdminAccount(
-      { email: uniqueEmail('leader'), role: 'class_leader', userId },
-      { operator: operatorOf(operator) },
-    );
-    createdAdmins.push(created.id);
-
-    expect(created.scope).toEqual({
-      all: false,
-      boothIds: [],
-      canReviewPayments: false,
-      canReviewCharges: false,
-    });
-    expect(await aliveBoothIds(created.id)).toEqual([]);
 
     await expect(
       createAdminAccount(
-        { email: uniqueEmail('leader2'), role: 'class_leader' },
+        // 서비스는 본문 검사를 지난 값만 받지만, 서비스만 직접 부르는 곳도 있어 한 번 더 막아요.
+        { email: uniqueEmail('leader'), role: 'class_leader', userId } as never,
         { operator: operatorOf(operator) },
       ),
     ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
   });
 
-  it('목록은 살아 있는 계정만 담당 부스와 함께 id 순으로 돌려준다', async () => {
-    const booth = await createBooth();
-    const created = await createAdminAccount(
-      { email: uniqueEmail('list'), role: 'teacher', scope: { boothIds: [booth] } },
+  it('앱 회원 연결은 역할과 상관없이 한 계정에만 붙고, 없는 · 탈퇴한 회원은 400 이다', async () => {
+    const userId = await createUser();
+
+    // 선생님 계정에도 같은 규칙이 적용돼요. (ERD 규칙 45 — 사용자당 살아 있는 계정 하나)
+    const first = await createAdminAccount(
+      { email: uniqueEmail('linked'), role: 'teacher', userId },
       { operator: operatorOf(operator) },
     );
-    createdAdmins.push(created.id);
+    createdAdmins.push(first.id);
+
+    await expect(
+      createAdminAccount(
+        { email: uniqueEmail('linked2'), role: 'teacher', userId },
+        { operator: operatorOf(operator) },
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'CONFLICT' });
+
+    // 없는 회원은 외래 키 오류(500)가 아니라 검증 오류(400)예요.
+    await expect(
+      createAdminAccount(
+        { email: uniqueEmail('missing'), role: 'teacher', userId: 999_999_999 },
+        { operator: operatorOf(operator) },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+
+    // 탈퇴한 회원도 연결할 수 없어요.
+    await getPool().execute('UPDATE users SET deleted_at = CURRENT_TIMESTAMP(3) WHERE id = ?', [
+      userId,
+    ]);
+    await getPool().execute(
+      'UPDATE admin_accounts SET deleted_at = CURRENT_TIMESTAMP(3) WHERE id = ?',
+      [first.id],
+    );
+
+    await expect(
+      createAdminAccount(
+        { email: uniqueEmail('withdrawn'), role: 'admin', userId },
+        { operator: operatorOf(operator) },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+  });
+
+  it('목록의 scope 는 /admin/me 와 같은 실제 권한이다 — 선생님 전체, 반장은 반장 플래그의 담당 부스', async () => {
+    const teacher = await createAdminAccount(
+      { email: uniqueEmail('list'), role: 'teacher' },
+      { operator: operatorOf(operator) },
+    );
+    createdAdmins.push(teacher.id);
+
+    const leader = await createClassLeaderUser();
+    const leaderAdminId = await insert('admin_accounts', {
+      email: uniqueEmail('leader'),
+      name: '이재원',
+      role: 'class_leader',
+      scope_all: 0,
+      can_review_payments: 0,
+      can_review_charges: 0,
+      user_id: leader.userId,
+    });
+    createdAdmins.push(leaderAdminId);
 
     const list = await listAdminAccounts();
-    const found = list.items.find((item) => item.id === created.id);
+    const foundTeacher = list.items.find((item) => item.id === teacher.id);
+    const foundLeader = list.items.find((item) => item.id === leaderAdminId);
 
-    expect(found).toMatchObject({ role: 'teacher', scope: { boothIds: [booth] } });
+    expect(foundTeacher?.scope).toEqual({
+      all: true,
+      boothIds: [],
+      canReviewPayments: true,
+      canReviewCharges: true,
+    });
+    // 반장은 저장된 지정이 아니라 반장 플래그의 반 · 부스가 실제 범위예요.
+    expect(foundLeader?.scope).toEqual({
+      all: false,
+      boothIds: [leader.boothId],
+      canReviewPayments: false,
+      canReviewCharges: false,
+    });
     expect(list.items.map((item) => item.id)).toEqual(
       [...list.items.map((item) => item.id)].sort((a, b) => a - b),
     );
   });
 
-  it('계정을 지우면 204 대신 soft delete 되고 담당 범위 매핑도 함께 지워진다', async () => {
+  it('계정을 지우면 soft delete 되고 담당 범위 매핑도 지워지며, 관리 기록 before 에 이전 매핑이 남는다', async () => {
     const booth = await createBooth();
     const created = await createAdminAccount(
       { email: uniqueEmail('delete'), role: 'teacher', scope: { boothIds: [booth] } },
@@ -317,7 +472,12 @@ describe('admin-account-admin.service (실제 DB)', () => {
       'admin_account.delete',
     ]);
 
-    // 지운 계정은 목록에도 팔호 없다
+    // 지운 계정의 관리 기록 before 에는 지우기 전 담당 부스가 남아 있어요. (ERD 규칙 9)
+    const { before, after } = await lastAuditOf(created.id, 'admin_account.delete');
+    expect(before?.scope.boothIds).toEqual([booth]);
+    expect(after).toBeNull();
+
+    // 지운 계정은 목록에도 없어요.
     const list = await listAdminAccounts();
     expect(list.items.some((item) => item.id === created.id)).toBe(false);
   });
@@ -333,5 +493,30 @@ describe('admin-account-admin.service (실제 DB)', () => {
         operator: { id: 999_999, email: 'ghost@sdh.hs.kr', name: null, role: 'admin' },
       }),
     ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('커밋 뒤 Redis 세션 정리가 실패해도 삭제는 그대로 끝난다 (204)', async () => {
+    const created = await createAdminAccount(
+      { email: uniqueEmail('redis-down'), role: 'teacher' },
+      { operator: operatorOf(operator) },
+    );
+    createdAdmins.push(created.id);
+
+    // Redis 연결을 끊어 커밋 뒤 세션 정리가 실패하게 만들어요.
+    await disconnectRedis();
+
+    try {
+      await expect(
+        deleteAdminAccount(created.id, { operator: operatorOf(operator) }),
+      ).resolves.toBeUndefined();
+    } finally {
+      await connectRedis();
+    }
+
+    const [rows] = await getPool().execute<(RowDataPacket & { deleted_at: Date | null })[]>(
+      'SELECT deleted_at FROM admin_accounts WHERE id = ?',
+      [created.id],
+    );
+    expect(rows[0].deleted_at).not.toBeNull();
   });
 });

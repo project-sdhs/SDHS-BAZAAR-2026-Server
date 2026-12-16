@@ -42,11 +42,6 @@ interface AdminAccountDbRow extends RowDataPacket {
   last_login_at: Date | null;
 }
 
-interface BoothMapperRow extends RowDataPacket {
-  admin_id: number;
-  booth_id: number;
-}
-
 interface IdRow extends RowDataPacket {
   id: number;
 }
@@ -80,32 +75,6 @@ export async function findAllAdmins(): Promise<AdminAccountRow[]> {
   );
 
   return rows.map(toAdminAccountRow);
-}
-
-/** 관리자별 담당 부스 id (살아 있는 매핑만). 계정이 없으면 빈 배열이에요. */
-export async function findBoothIdsByAdminIds(
-  adminIds: readonly number[],
-): Promise<Map<number, number[]>> {
-  const result = new Map<number, number[]>();
-
-  if (adminIds.length === 0) {
-    return result;
-  }
-
-  const [rows] = await getPool().query<BoothMapperRow[]>(
-    `SELECT admin_id, booth_id
-     FROM admin_account_booths
-     WHERE deleted_at IS NULL
-     ORDER BY admin_id, booth_id`,
-  );
-
-  for (const row of rows) {
-    const current = result.get(row.admin_id) ?? [];
-    current.push(row.booth_id);
-    result.set(row.admin_id, current);
-  }
-
-  return result;
 }
 
 /** 살아 있는 관리자 계정 한 건. 없거나 삭제됐으면 null 이에요. */
@@ -144,12 +113,18 @@ export async function findAdminIdByEmail(
   return rows[0]?.id ?? null;
 }
 
-/** 이 앱 회원과 연결된 살아 있는 백오피스 계정. (사용자당 하나 — 서버 규칙 45) */
+/**
+ * 이 앱 회원과 연결된 살아 있는 백오피스 계정. (사용자당 하나 — ERD 규칙 45)
+ *
+ * 쓰기 경로는 **설정 행을 잠근 뒤 같은 트랜잭션의 connection 으로** 불러요.
+ * (역할과 상관없이 모든 회원 연결이 같은 규칙을 써요)
+ */
 export async function findAdminIdByUserId(
+  connection: PoolConnection,
   userId: number,
   excludeId: number | null = null,
 ): Promise<number | null> {
-  const [rows] = await getPool().execute<IdRow[]>(
+  const [rows] = await connection.execute<IdRow[]>(
     `SELECT id
      FROM admin_accounts
      WHERE user_id = ?
@@ -162,13 +137,16 @@ export async function findAdminIdByUserId(
   return rows[0]?.id ?? null;
 }
 
-/** 살아 있는 앱 회원 id 인지. (반장 계정 연결 확인) */
-export async function countAliveUsers(userIds: readonly number[]): Promise<number> {
+/** 살아 있는 앱 회원 id 인지. (계정의 회원 연결 확인 — 같은 트랜잭션의 connection 으로) */
+export async function countAliveUsers(
+  connection: PoolConnection,
+  userIds: readonly number[],
+): Promise<number> {
   if (userIds.length === 0) {
     return 0;
   }
 
-  const [rows] = await getPool().query<RowDataPacket[]>(
+  const [rows] = await connection.query<RowDataPacket[]>(
     `SELECT id FROM users
      WHERE deleted_at IS NULL
        AND id IN (${userIds.map(() => '?').join(', ')})`,

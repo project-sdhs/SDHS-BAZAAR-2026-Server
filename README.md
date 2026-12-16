@@ -321,17 +321,20 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 백오피스 계정(관리자 · 선생님 · 반장)을 추가 · 수정 · 삭제하는 API 네 개예요. **관리자(`admin`)만** 쓸 수 있어요.
 선생님 · 반장이 부르면 `403 NOT_ADMIN`, 세션이 없으면 `401 UNAUTHORIZED` 이고, 바꾸는 요청(`POST` · `PATCH` · `DELETE`)은 `Origin` · `X-CSRF-Token` 이 맞아야 해요. (SRV-06 · SRV-09 · SRV-33)
 
-- `GET /admin/admins` — 살아 있는 계정을 id 순으로 돌려줘요. 한 건은 `{ id, email, name, role, scope: { all, boothIds, canReviewPayments, canReviewCharges }, createdAt, lastLoginAt }` 이에요. `scope` 는 `GET /admin/me` 와 같은 모양(`AdminScopePayload`)이라 화면이 같은 코드로 그려요.
+- `GET /admin/admins` — 살아 있는 계정을 id 순으로 돌려줘요. 한 건은 `{ id, email, name, role, scope: { all, boothIds, canReviewPayments, canReviewCharges }, createdAt, lastLoginAt }` 이에요. `scope` 는 `GET /admin/me` 와 같은 모양 · 같은 계산(`computeAdminScope`)이라 화면이 같은 코드로 그려요. 그래서 관리자 · 선생님은 `all: true` · `boothIds: []`, 반장은 반장 플래그에서 계산한 담당 부스가 나와요.
 - `POST /admin/admins` — 본문 `{ email, name?, role, scope?, userId? }` → `201` 만든 계정.
+  - `role` 은 **`admin` · `teacher` 만** 받아요. 반장(`class_leader`) 계정은 반장 지정(SRV-38) 트랜잭션에서만 만들어요. (`400 VALIDATION_FAILED`, `fields.role` — ERD 규칙 31 · 45, WEB-32)
   - `email` 은 소문자로 저장하는 로그인 키예요. 살아 있는 계정과 겹치면 `409 CONFLICT` 예요.
-  - **관리자(`admin`)는 범위 · 검토 권한이 항상 전체**예요. `scope.all` · `canReviewPayments` · `canReviewCharges` 를 `false` 로 보내도 항상 `true` 로 저장해요. (ERD 서버 규칙 45)
-  - 반장(`class_leader`) 계정은 **앱 회원(`userId`)이 필수**예요. 담당 범위는 저장하지 않고 그 회원의 반장 지정에서 계산하므로, `scope.boothIds` 를 보내면 `400 VALIDATION_FAILED` (`fields.scope.boothIds`) 예요. 한 회원에는 살아 있는 계정 하나만 만들 수 있어요. (`409`)
-  - `scope.boothIds` 는 담당 부스 id 배열이에요. 중복은 빼고 오름차순으로 저장하고, 없거나 지운 부스가 섞여 있으면 `400` (`fields.scope.boothIds`) 예요.
-- `PATCH /admin/admins/{id}` — 보낸 값만 바꿔요. `scope.boothIds` 를 보내면 담당 부스를 **통째로 교체**해요. (빠진 부스 매핑은 `deleted_at` 만 채워 이력으로 남겨요) 없는 계정은 `404 NOT_FOUND`, 이메일이 겹치면 `409 CONFLICT` 예요.
+  - **관리자 · 선생님은 범위 · 검토 권한이 항상 전체**예요. (SRV-10) 그래서 `scope.all` · `canReviewPayments` · `canReviewCharges` 를 `false` 로 보내면 `400 VALIDATION_FAILED` (`fields.scope.all` 등) 로 저장을 막고, 저장값은 항상 `true` 예요.
+  - `userId`(앱 회원 연결)는 역할과 상관없이 **사용자당 살아 있는 계정 하나**예요. (ERD 규칙 45) 없는 · 탈퇴한 회원이면 `400` (`fields.userId`), 이미 연결된 회원이면 `409 CONFLICT` 예요. 이 검사는 **설정 행을 잠근 뒤 같은 트랜잭션**에서 해요.
+  - `scope.boothIds` 는 담당 부스 id 배열이에요. 중복은 빼고 오름차순으로 저장하고, 없거나 지운 부스가 섞여 있으면 `400` (`fields.scope.boothIds`) 예요. 보낸 담당 부스는 관리 기록(`admin_account.create`)에 남지만, 선생님의 실제 권한은 전체라 응답 `scope.boothIds` 는 빈 배열이에요.
+- `PATCH /admin/admins/{id}` — 보낸 값만 바꿔요. `scope.boothIds` 를 보내면 담당 부스를 **통째로 교체**해요. (빠진 부스 매핑은 `deleted_at` 만 채워 이력으로 남겨요) 없는 계정은 `404 NOT_FOUND`, 이메일이 겹치면 `409 CONFLICT`, 반장 역할로 바꾸거나 반장 계정의 역할을 바꾸려 하면 `400 VALIDATION_FAILED`(`fields.role`) 예요.
 - `DELETE /admin/admins/{id}` — `204`(본문 없음). 계정을 soft delete 하고 담당 범위 매핑도 함께 지우며, **그 계정의 백오피스 세션도 지워요.** (Redis)
   - **마지막 관리자**는 지울 수도, 관리자 역할에서 내릴 수도 없어요. (`409 CONFLICT`)
   - **자기 계정**은 지울 수 없어요. (`409 CONFLICT` — 스스로 잠기지 않게)
+  - 커밋 뒤 Redis 세션 정리가 실패해도 **삭제는 이미 끝난 일이라 `204` 를 그대로** 돌려줘요. (지운 계정은 인증 미들웨어가 DB 에서 다시 확인해 막아요) 실패는 서버 로그에 남기고 한 번 더 시도해요.
 - 쓰기는 설정 1행(`bazaar_settings`)과 관리자(`role = 'admin'`) 행을 `FOR UPDATE` 로 잠근 뒤 **같은 트랜잭션**에서 확인 · 저장 · 관리 기록(`admin_account.create` · `update` · `delete`)을 해요. (ERD 서버 규칙 1 · 2 · 45, SRV-14)
+- 관리 기록의 `before` 에는 **바꾸기 전에 읽은** 담당 부스 목록이, `after` 에는 바꾼 뒤 목록이 들어가요. (ERD 규칙 9 — 변경 전 값을 복구할 수 있게) 그래서 계정 삭제 기록의 `before.scope.boothIds` 에도 지우기 전 담당 부스가 남아요.
 
 ### 크레딧 조정 (SRV-39)
 
