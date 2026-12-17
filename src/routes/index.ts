@@ -4,6 +4,7 @@ import { adminAccountRouter } from './admin-account.routes.js';
 import { adminAuthRouter } from './admin-auth.routes.js';
 import { adminCreditRouter } from './admin-credit.routes.js';
 import { adminMemberRouter } from './admin-member.routes.js';
+import { adminPaymentRouter } from './admin-payment.routes.js';
 import { adminSettingsRouter } from './admin-settings.routes.js';
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
@@ -82,3 +83,7 @@ router.use(adminCreditRouter);
 
 // 설정 — 바자회 설정 · Google 그룹 연결 (SRV-42)
 router.use('/admin', adminSettingsRouter);
+
+// 결제 내역 · 집계 · 환불 · CSV (SRV-41)
+// `/admin/payments` · `/admin/payments/{id}/refund` 는 앞에 `/admin` 이 붙어 있어서 루트에 붙여요.
+router.use(adminPaymentRouter);
