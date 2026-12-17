@@ -98,6 +98,8 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 | `POST /admin/admins`         | 본문 `{ "email", "name", "role", "scope", "userId" }` → `201` 만든 계정 · 이메일이 겹치면 `409` `CONFLICT`                                                   |
 | `PATCH /admin/admins/{id}`   | 본문 `{ "name": "김민정" }` 처럼 바꿀 값만 → `200` 바뀐 계정 · 없으면 `404` · 마지막 관리자를 내리면 `409` `CONFLICT`                                        |
 | `DELETE /admin/admins/{id}`  | `204` 본문 없음 · 없으면 `404` · 마지막 관리자 · 자기 계정이면 `409` `CONFLICT`                                                                              |
+| `POST /boards/connect`       | 본문 `{ "boothCode": "483920" }` → `200` `{ "token": "…", "boothId": 23 }` · 없는 부스 코드면 `404` · 시도가 너무 많으면 `429` `RATE_LIMITED` |
+| `GET /boards/me`             | `Authorization: Board <token>` → `200` `{ "booth", "menus", "orderingPaused", "pausedAt", "closesAt", "popularMenuIds", "orderQrValue" }` · 기기 토큰이 없거나 폐기됐으면 `401` |
 | 없는 경로                    | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
 | 잘못된 본문                  | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
 

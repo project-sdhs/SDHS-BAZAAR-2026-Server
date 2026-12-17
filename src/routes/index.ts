@@ -7,6 +7,7 @@ import { adminMemberRouter } from './admin-member.routes.js';
 import { adminSettingsRouter } from './admin-settings.routes.js';
 import { appVersionRouter } from './app-version.routes.js';
 import { authRouter } from './auth.routes.js';
+import { boardRouter } from './board.routes.js';
 import { boothDetailRouter } from './booth-detail.routes.js';
 import { boothMapRouter } from './booth-map.routes.js';
 import { adminMenuRouter, boothOpsRouter } from './booth-ops.routes.js';
@@ -38,6 +39,9 @@ router.use('/admin', adminAccountRouter);
 
 // 반 인원 · 캐셔 지정 · 학생 확인 (SRV-29)
 router.use('/classes', classMemberRouter);
+
+// 메뉴판(키오스크) 기기 연결 · 정보 · 실시간 스트림 (SRV-32)
+router.use('/boards', boardRouter);
 
 // 부스 목록 · 추천 (SRV-21)
 router.use('/booths', boothRouter);
