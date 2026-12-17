@@ -188,6 +188,25 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - 폐기된 기기의 예전 토큰은 다음 요청부터 `401 BOARD_REPLACED` 를 받아요.
 - 이미 열려 있던 요청(`/boards/me/stream`)은 폐기되는 순간 서버가 응답을 끝내요. 스트림 쪽은 응답의 `close` 이벤트에서 구독 · 타이머를 정리하면 돼요.
 
+### 메뉴판 — 기기 연결 · 메뉴판 정보 · 실시간 스트림 (SRV-32)
+
+키오스크(메뉴판) 화면이 쓰는 API 세 개예요. 로그인 없이 부스 코드로 연결하고, 그 뒤로는 기기 토큰을 써요.
+
+- `POST /boards/connect` — 본문 `{ "boothCode": "483920" }`(숫자 6자리, `booths.booth_code`)로 기기를 연결해요. 응답은 `{ "token": "…", "boothId": 23 }` 이고 `token` 은 base64url 43자예요. **토큰 원문은 이 응답에서만** 볼 수 있어요. (DB 에는 SHA-256 해시만 남아요) 같은 부스에 새 기기가 연결되면 이전 기기는 폐기돼요. 없거나 지운 부스 코드는 `404 NOT_FOUND`, 본문이 틀리면 `400 VALIDATION_FAILED`(`fields.boothCode`) 예요.
+  - 메뉴판은 부스를 열기 전에 먼저 설치하므로 **숨김(`hidden`) 부스도 연결 · 조회할 수 있어요.** (앱에 보이는 목록 · 상세는 숨김 부스를 빼요. SRV-23)
+  - 요청 횟수 제한(SRV-12 `rateLimitPolicies.menu`)은 **IP + 검증을 통과한 부스 코드** 기준으로 10분에 5번이에요. 그래서 부스 코드를 먼저 확인(`resolveBoardBooth`)한 뒤 제한을 붙여요. 없는 코드는 횟수에 세지 않아요.
+  - 메뉴판은 앱 공개 여부와 상관없이 켜 두는 기기라서 `APP_NOT_OPEN`(503) 검사를 하지 않아요.
+- `GET /boards/me` — 이 기기에 연결된 부스의 메뉴판 정보예요. API 문서의 `BoardMe` 계약대로 **모든 필드가 필수**예요.
+  - `booth` 는 부스 목록(SRV-21)의 부스 모양과 같고, `menus` 는 부스 메뉴(SRV-23)와 같은 모양으로 **판매 중지 메뉴도 함께** 보내요.
+  - `orderingPaused` · `pausedAt` 은 부스 운영(SRV-13 · SRV-30)의 주문 정지 상태예요. 정지 시각은 ISO 8601(`pausedAt`)이고, 정지 중이 아니면 `false` · `null` 이에요.
+  - `closesAt` 은 **오늘(Asia/Seoul) 마감 시각**이에요. 한국 날짜의 마감 순간을 계산해 **UTC 로 직렬화**해요. (API 4855~4858행 — 예: 한국 2026-12-07 15:00 → `2026-12-07T06:00:00.000Z`)
+  - `popularMenuIds` 는 오늘 완료 결제에서 가장 많이 팔린 메뉴 **id 를 최대 2개**예요. (판매 수량 내림차순, 같으면 id 오름차순) 오늘 결제가 없으면 빈 배열이에요.
+  - `orderQrValue` 는 메뉴판에 띄우는 주문 QR 값이에요. 지금 쓰는 QR 코드를 `<웹 주소>/q/{코드}?src=board` 모양으로 만들어요. **`BoardMe.required` 라서 200 응답에서는 항상 문자열**이고, 활성 QR 이 하나도 없는 부스는 그 자리에서 QR 을 하나 발급해요. (설정 행 → 부스 행 순서로 잠그고 다시 확인해 활성 QR 은 하나 — ERD 규칙 28, 발급 관리자는 `NULL`) 새 코드는 **이전 발급 이력 전체(비활성 · 지운 이력 포함)** 와 대조해 겹치면 다시 뽑고, 겹치지 않는 코드만 저장해요. 다시 뽑아도 계속 겹치면 `500 QR_CODE_GENERATION_FAILED` 예요.
+    - 웹 주소는 `.env` 의 `ORDER_QR_WEB_ORIGIN`(배포한 웹 주소)을 써요. 설정이 없으면 요청이 들어온 주소(`<프로토콜>://<호스트>`)를 써요. 예시 도메인을 코드에 박지 않아요.
+    - 앱은 이 값을 읽어 코드와 `src=board` 를 꺼내요. (앱 `QrPayload` → `POST /payments` 의 `source: "board"`) QR 인쇄용 `boardQrValue`(SRV-34)도 같은 모양이라 `ORDER_QR_WEB_ORIGIN` 을 함께 쓰면 돼요.
+  - 연결한 부스가 그사이 지워졌으면 `404 NOT_FOUND` 예요.
+- `GET /boards/me/stream` — 메뉴판 실시간 스트림(SRV-17)이에요. 채널은 `board:{부스 id}` 이고 이벤트는 `menu.updated` · `booth.status` · `qr.reissued` 예요. 기기가 폐기되면 서버가 응답을 끝내요.
+
 ### 앱 인증 (SRV-18)
 
 앱은 Google · 카카오 · Apple SDK 로 로그인한 뒤 받은 토큰을 `POST /auth/social` 로 보내요. 응답은 API 명세(`디지텍 바자회 API`) 그대로 `{ accessToken, accessTokenExpiresIn, refreshToken, refreshTokenExpiresIn, tokenType, isNewUser, user }` 예요. `user` 는 `GET /users/me` 와 같은 모양(`id`, `name`, `email`, `provider`, `accountType`, `schoolAccount`, `studentNo`, `depositCode`, `class`, `role`, `teacherClasses`, `assigned`, `verified`, `verifiedAt`, `operatingBooths`)이고, `role` · `accountType` · `operatingBooths` 는 SRV-08 의 범위 계산을 그대로 써요. Access 토큰은 HS256 JWT(30분, `accessTokenExpiresIn` = 1800)이고 `Authorization: Bearer <accessToken>` 으로 보내요. Refresh 토큰(14일, `refreshTokenExpiresIn` = 1209600)은 원문 대신 SHA-256 해시만 `refresh_tokens` 에 저장해요.
