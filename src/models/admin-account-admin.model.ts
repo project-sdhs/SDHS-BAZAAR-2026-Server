@@ -28,7 +28,8 @@ const idList = z
  * - `boothIds`: 담당 부스 id 집합. 보내면 **통째로 교체**해요. (빠진 부스는 범위에서 빼요)
  * - `canReviewPayments` · `canReviewCharges`: 결제 · 입금 검토 권한. 관리자 · 선생님이면 항상 true 예요.
  *
- * 이 API 는 관리자 · 선생님 계정만 다루므로, 전체 범위 · 검토 권한을 끄는 `false` 는 받지 않아요.
+ * 이 API 는 관리자 · 선생님 계정만 다루므로, 전체 범위 · 검토 권한을 끄는 `false` 가 와도 저장 전에
+ * 400 으로 막지 않고 역할에 맞게 `true` 로 정규화해요. (API 문서 POST 설명 · SRV-10 · 실제 권한 유지)
  * 반장(class_leader) 계정은 반장 지정(SRV-38)에서 만들어요. 범위는 그 사람의 반장 플래그에서
  * 계산되기 때문이에요. (ERD `admin_account_booths` 주석 · 서버 규칙 45)
  */

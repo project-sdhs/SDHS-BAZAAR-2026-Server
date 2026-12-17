@@ -8,7 +8,6 @@ import { toAdminScopePayload, type AdminScopePayload } from '../models/admin-sco
 import type {
   AdminAccountList,
   AdminAccountSummary,
-  AdminScopeBody,
   CreateAdminAccountBody,
   UpdateAdminAccountBody,
 } from '../models/admin-account-admin.model.js';
@@ -24,7 +23,8 @@ import { computeAdminScope } from './admin-scope.service.js';
  * 지켜야 하는 것 (ERD `admin_accounts` 주석 · 서버 규칙 45)
  * - 이메일은 로그인 키예요. 살아 있는 계정끼리 겹치면 409 CONFLICT 예요.
  * - 관리자(role = 'admin') · 선생님(role = 'teacher')은 담당 범위가 항상 전체이고
- *   결제 · 입금 검토 권한도 항상 있어요. (SRV-10) 그래서 전체 범위 · 검토 권한을 끄는 값은 받지 않아요.
+ *   결제 · 입금 검토 권한도 항상 있어요. (SRV-10) API 문서대로 `false` 가 와도 400 으로 막지 않고
+ *   역할에 맞게 `true` 로 정규화해 저장 · 응답해요. (입력 거절과 실제 권한 유지는 별개예요)
  * - 반장(class_leader) 계정은 **이 API 에서 만들거나 역할을 바꾸지 않아요.**
  *   반장 계정은 반장 지정(SRV-38) 트랜잭션에서만 만들어요. (ERD 규칙 31 · 45, WEB-32)
  * - 앱 회원 연결(userId)은 역할과 상관없이 **사용자당 살아 있는 계정 하나**예요. (ERD 규칙 45)
@@ -137,33 +137,6 @@ function requireManagedRole(role: AdminRole): void {
 }
 
 /**
- * 전체 범위 · 검토 권한을 끄는 값을 막아요.
- *
- * 이 API 가 다루는 관리자 · 선생님은 담당 범위와 결제 · 입금 검토 권한이 항상 전체예요. (SRV-10)
- * 그래서 `false` 를 받아 저장하면 응답의 실제 권한과 저장값이 어긋나요. (`true` 는 그대로 받아요)
- */
-function requireFullScope(scope: AdminScopeBody): void {
-  const fields: Record<string, string> = {};
-
-  if (scope.all === false) {
-    fields['scope.all'] = '관리자 · 선생님은 모든 부스 · 반을 담당해요.';
-  }
-  if (scope.canReviewPayments === false) {
-    fields['scope.canReviewPayments'] = '관리자 · 선생님은 결제 검토 권한이 항상 있어요.';
-  }
-  if (scope.canReviewCharges === false) {
-    fields['scope.canReviewCharges'] = '관리자 · 선생님은 입금 검토 권한이 항상 있어요.';
-  }
-
-  if (Object.keys(fields).length > 0) {
-    throw new BadRequestError({
-      fields,
-      message: '이 역할은 담당 범위 · 검토 권한을 뺄 수 없어요. 역할로 권한을 정해 주세요.',
-    });
-  }
-}
-
-/**
  * 앱 회원 연결을 확인해요. (살아 있는 회원 · 사용자당 살아 있는 계정 하나 — ERD 규칙 45)
  *
  * 역할과 상관없이 모든 non-null `userId` 에 적용하고, **반드시 설정 행을 잠근 뒤 같은 트랜잭션에서**
@@ -201,7 +174,6 @@ export async function createAdminAccount(
   const scope = body.scope ?? {};
 
   requireManagedRole(body.role);
-  requireFullScope(scope);
   await requireAliveBooths(scope.boothIds ?? []);
 
   return withTransaction(async (connection) => {
@@ -253,6 +225,40 @@ export async function createAdminAccount(
 }
 
 /**
+ * 기존 반장 계정에서 이 API 가 바꾸면 안 되는 값을 막아요. (ERD 규칙 31 · 45, WEB-32)
+ *
+ * 반장은 `user_id` 가 필수이고 담당 범위는 반장 플래그에서 계산해요(저장 부스 매핑을 쓰지 않아요).
+ * 그래서 회원 연결(`userId`) · 담당 부스(`scope.boothIds`)는 반장 지정(SRV-38) 트랜잭션만 바꿔요.
+ * `role` 을 생략해도 이 경로로 연결이나 범위를 바꿀 수 없어요. 이름만 고치는 정상 수정은
+ * 연결 · 권한을 그대로 두고 통과해요.
+ */
+function requireClassLeaderUntouched(
+  before: adminAccountRepository.AdminAccountRow,
+  changes: UpdateAdminAccountBody,
+): void {
+  const fields: Record<string, string> = {};
+
+  if (changes.role !== undefined) {
+    fields.role = '반장 계정의 역할은 반장 지정에서 바꿔요.';
+  }
+  if (changes.userId !== undefined && changes.userId !== before.userId) {
+    fields.userId = '반장 계정의 회원 연결은 반장 지정에서 바꿔요.';
+  }
+
+  const boothIds = changes.scope?.boothIds;
+  if (boothIds !== undefined && boothIds.length > 0) {
+    fields['scope.boothIds'] = '반장 계정의 담당 부스는 반장 플래그에서 계산해요.';
+  }
+
+  if (Object.keys(fields).length > 0) {
+    throw new BadRequestError({
+      fields,
+      message: '반장 계정은 반장 지정(SRV-38)에서 다뤄 주세요.',
+    });
+  }
+}
+
+/**
  * PATCH /admin/admins/{id} — 계정 수정 (보낸 값만)
  *
  * 마지막 관리자를 관리자에서 내리면 409 CONFLICT, 반장 역할로 바꾸려 하면 400 이에요.
@@ -268,7 +274,6 @@ export async function updateAdminAccount(
   if (changes.role !== undefined) {
     requireManagedRole(changes.role);
   }
-  requireFullScope(scope);
   await requireAliveBooths(scope.boothIds ?? []);
 
   return withTransaction(async (connection) => {
@@ -285,13 +290,11 @@ export async function updateAdminAccount(
 
     const role = changes.role ?? before.role;
 
-    // 반장 계정의 역할은 반장 지정(SRV-38)에서만 바꿔요.
+    // 기존 반장 계정의 역할 · 회원 연결 · 담당 범위는 반장 지정(SRV-38) 흐름이 관리해요.
+    // 역할을 생략해도 다른 경로로 연결이나 범위를 바꿀 수 없게, 보낸 값이 바뀌는지로 막아요.
     // (역할 자체를 class_leader 로 보내는 것은 본문 검사에서 400 으로 막아요)
-    if (before.role === 'class_leader' && changes.role !== undefined) {
-      throw new BadRequestError({
-        fields: { role: '반장 계정의 역할은 반장 지정에서 바꿔요.' },
-        message: '반장 계정은 반장 지정(SRV-38)에서 다뤄 주세요.',
-      });
+    if (before.role === 'class_leader') {
+      requireClassLeaderUntouched(before, changes);
     }
 
     // 마지막 관리자는 관리자에서 내릴 수 없어요.

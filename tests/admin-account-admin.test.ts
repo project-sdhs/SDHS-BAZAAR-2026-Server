@@ -362,19 +362,29 @@ describe('SRV-43 관리자 계정 관리', () => {
       );
     });
 
-    it('전체 범위 · 검토 권한을 끄는 값은 저장하지 않고 400 VALIDATION_FAILED', async () => {
+    it('전체 범위 · 검토 권한을 끄는 false 를 보내도 역할에 맞게 true 로 정규화해 201', async () => {
       const res = await write('post', '/admin/admins', {
         email: 'off@example.com',
         role: 'admin',
         scope: { all: false, canReviewPayments: false, canReviewCharges: false },
       });
 
-      expect(res.status).toBe(400);
-      expect(body<ErrorBody>(res).code).toBe('VALIDATION_FAILED');
-      expect(body<ErrorBody>(res).fields).toHaveProperty('scope.all');
-      expect(body<ErrorBody>(res).fields).toHaveProperty('scope.canReviewPayments');
-      expect(body<ErrorBody>(res).fields).toHaveProperty('scope.canReviewCharges');
-      expect(adminRepo.insertAdmin).not.toHaveBeenCalled();
+      // 입력을 거절하지 않고, 역할(admin)의 실제 권한인 전체 · 검토 권한으로 저장 · 응답해요.
+      expect(res.status).toBe(201);
+      expect(body<AdminAccountSummary>(res).scope).toEqual({
+        all: true,
+        boothIds: [],
+        canReviewPayments: true,
+        canReviewCharges: true,
+      });
+      expect(adminRepo.insertAdmin).toHaveBeenCalledWith(
+        {},
+        expect.objectContaining({
+          scopeAll: true,
+          canReviewPayments: true,
+          canReviewCharges: true,
+        }),
+      );
     });
 
     it('선생님은 담당 부스를 저장하고, 응답 scope 는 실제 권한(전체)을 나타낸다', async () => {
@@ -529,6 +539,82 @@ describe('SRV-43 관리자 계정 관리', () => {
       expect(res.status).toBe(400);
       expect(body<ErrorBody>(res).fields).toHaveProperty('role');
       expect(adminRepo.updateAdmin).not.toHaveBeenCalled();
+    });
+
+    it('기존 반장 계정은 role 을 생략해도 회원 연결을 풀거나 바꿀 수 없다 (400, fields.userId)', async () => {
+      store.set(
+        8,
+        storedAdmin({
+          id: 8,
+          email: 'leader@example.com',
+          name: '이재원',
+          role: 'class_leader',
+          scopeAll: false,
+          canReviewPayments: false,
+          canReviewCharges: false,
+          userId: 1042,
+        }),
+      );
+
+      const unlinked = await write('patch', '/admin/admins/8', { userId: null });
+      expect(unlinked.status).toBe(400);
+      expect(body<ErrorBody>(unlinked).code).toBe('VALIDATION_FAILED');
+      expect(body<ErrorBody>(unlinked).fields).toHaveProperty('userId');
+
+      const relinked = await write('patch', '/admin/admins/8', { userId: 1051 });
+      expect(relinked.status).toBe(400);
+      expect(body<ErrorBody>(relinked).fields).toHaveProperty('userId');
+
+      // 기존 연결(user_id)이 그대로 남아 있어요. (ERD 규칙 45 — 반장은 user_id 필수)
+      expect(store.get(8)?.userId).toBe(1042);
+      expect(adminRepo.updateAdmin).not.toHaveBeenCalled();
+    });
+
+    it('기존 반장 계정에 담당 부스를 저장할 수 없다 (400, fields.scope.boothIds)', async () => {
+      store.set(
+        8,
+        storedAdmin({
+          id: 8,
+          email: 'leader@example.com',
+          name: '이재원',
+          role: 'class_leader',
+          scopeAll: false,
+          canReviewPayments: false,
+          canReviewCharges: false,
+          userId: 1042,
+        }),
+      );
+
+      const res = await write('patch', '/admin/admins/8', { scope: { boothIds: [24] } });
+
+      expect(res.status).toBe(400);
+      expect(body<ErrorBody>(res).code).toBe('VALIDATION_FAILED');
+      expect(body<ErrorBody>(res).fields).toHaveProperty('scope.boothIds');
+      expect(adminRepo.replaceAdminBooths).not.toHaveBeenCalled();
+      expect(adminRepo.updateAdmin).not.toHaveBeenCalled();
+    });
+
+    it('PATCH 에 false 범위를 보내도 역할에 맞게 true 로 정규화한다', async () => {
+      const res = await write('patch', '/admin/admins/7', {
+        scope: { all: false, canReviewPayments: false, canReviewCharges: false },
+      });
+
+      expect(res.status).toBe(200);
+      expect(body<AdminAccountSummary>(res).scope).toEqual({
+        all: true,
+        boothIds: [],
+        canReviewPayments: true,
+        canReviewCharges: true,
+      });
+      expect(adminRepo.updateAdmin).toHaveBeenCalledWith(
+        {},
+        7,
+        expect.objectContaining({
+          scopeAll: true,
+          canReviewPayments: true,
+          canReviewCharges: true,
+        }),
+      );
     });
 
     it('없는 계정이면 404 NOT_FOUND', async () => {

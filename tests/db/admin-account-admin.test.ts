@@ -451,6 +451,120 @@ describe('admin-account-admin.service (실제 DB)', () => {
     );
   });
 
+  it('범위 · 검토 권한에 false 를 보내도 역할에 맞게 true 로 정규화한다 (생성 · 수정)', async () => {
+    const teacher = await createAdminAccount(
+      {
+        email: uniqueEmail('normalize'),
+        role: 'teacher',
+        scope: { all: false, canReviewPayments: false, canReviewCharges: false },
+      },
+      { operator: operatorOf(operator) },
+    );
+    createdAdmins.push(teacher.id);
+
+    // 입력을 거절하지 않고, 역할(선생님)의 실제 권한(전체 · 검토 권한)으로 저장 · 응답해요.
+    expect(teacher.scope).toEqual({
+      all: true,
+      boothIds: [],
+      canReviewPayments: true,
+      canReviewCharges: true,
+    });
+
+    const updated = await updateAdminAccount(
+      teacher.id,
+      { scope: { all: false, canReviewPayments: false, canReviewCharges: false } },
+      { operator: operatorOf(operator) },
+    );
+
+    expect(updated.scope).toEqual({
+      all: true,
+      boothIds: [],
+      canReviewPayments: true,
+      canReviewCharges: true,
+    });
+
+    const [rows] = await getPool().execute<
+      (RowDataPacket & {
+        scope_all: number;
+        can_review_payments: number;
+        can_review_charges: number;
+      })[]
+    >(
+      'SELECT scope_all, can_review_payments, can_review_charges FROM admin_accounts WHERE id = ?',
+      [teacher.id],
+    );
+    expect(rows[0]).toMatchObject({
+      scope_all: 1,
+      can_review_payments: 1,
+      can_review_charges: 1,
+    });
+  });
+
+  it('기존 반장 계정은 일반 PATCH 로 회원 연결 · 담당 부스를 바꿀 수 없다 (400) — 이름 수정은 연결을 유지한다', async () => {
+    const leader = await createClassLeaderUser();
+    const leaderAdminId = await insert('admin_accounts', {
+      email: uniqueEmail('leader-lock'),
+      name: '이재원',
+      role: 'class_leader',
+      scope_all: 0,
+      can_review_payments: 0,
+      can_review_charges: 0,
+      user_id: leader.userId,
+    });
+    createdAdmins.push(leaderAdminId);
+
+    const otherUserId = await createUser();
+
+    // role 을 생략해도 연결 · 범위는 반장 지정(SRV-38)만 바꿔요.
+    await expect(
+      updateAdminAccount(leaderAdminId, { userId: null }, { operator: operatorOf(operator) }),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+    await expect(
+      updateAdminAccount(
+        leaderAdminId,
+        { userId: otherUserId },
+        { operator: operatorOf(operator) },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+    await expect(
+      updateAdminAccount(
+        leaderAdminId,
+        { scope: { boothIds: [leader.boothId] } },
+        { operator: operatorOf(operator) },
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'VALIDATION_FAILED' });
+
+    // DB 의 user_id 와 담당 부스 매핑이 그대로예요. (ERD 규칙 45 — 반장은 user_id 필수 · 저장 매핑 미사용)
+    const [rows] = await getPool().execute<(RowDataPacket & { user_id: number | null })[]>(
+      'SELECT user_id FROM admin_accounts WHERE id = ?',
+      [leaderAdminId],
+    );
+    expect(rows[0].user_id).toBe(leader.userId);
+    expect(await aliveBoothIds(leaderAdminId)).toEqual([]);
+
+    // 이름만 고치는 정상 수정은 연결 · 권한을 그대로 두고, 응답 scope 는 반장 플래그의 실제 범위예요.
+    const updated = await updateAdminAccount(
+      leaderAdminId,
+      { name: '이재원(반장)' },
+      { operator: operatorOf(operator) },
+    );
+    expect(updated.name).toBe('이재원(반장)');
+    expect(updated.role).toBe('class_leader');
+    expect(updated.scope).toEqual({
+      all: false,
+      boothIds: [leader.boothId],
+      canReviewPayments: false,
+      canReviewCharges: false,
+    });
+
+    const [after] = await getPool().execute<(RowDataPacket & { user_id: number | null })[]>(
+      'SELECT user_id FROM admin_accounts WHERE id = ?',
+      [leaderAdminId],
+    );
+    expect(after[0].user_id).toBe(leader.userId);
+    expect(await aliveBoothIds(leaderAdminId)).toEqual([]);
+  });
+
   it('계정을 지우면 soft delete 되고 담당 범위 매핑도 지워지며, 관리 기록 before 에 이전 매핑이 남는다', async () => {
     const booth = await createBooth();
     const created = await createAdminAccount(

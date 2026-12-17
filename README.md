@@ -63,45 +63,45 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ## API
 
-| 요청                         | 응답                                                                                                                                                         |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /health`                | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                                                                 |
-| `GET /app-versions`          | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                                                                  |
-| `GET /app-versions/latest`   | `200` 지금 앱 버전 · 없으면 `404`                                                                                                                            |
-| `GET /app-versions/:id`      | `200` 앱 버전 · 없으면 `404`                                                                                                                                 |
-| `POST /app-versions`         | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                                                                |
-| `PATCH /app-versions/:id`    | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                                                               |
-| `POST /auth/social`          | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양)                                      |
-| `POST /auth/refresh`         | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                                                     |
-| `POST /auth/logout`          | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                                                            |
-| `GET /uploads/<경로>`        | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                                                                  |
-| `GET /booths/{id}`           | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                                                         |
-| `GET /booths/{id}/menus`     | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                                                               |
-| `GET /booths/map`            | `200` `{ "floorId", "markers": [마커, …] }` · 인증 필요 · `floorId`(선택)로 층을 고르고 `x` · `y` · `myFloorId` 를 보내면 거리 · 도보 시간 포함              |
-| `GET /booths/locations`      | `200` `{ "buildings": [건물, …] }` (건물 → 층 → 구역) · 앱 토큰 또는 백오피스 세션                                                                           |
-| `GET /me/credit`             | `200` `{ "balance": 12400, "used": 17600, "pendingChargeAmount": 0, "asOf": "…" }` · `401` · `503` `APP_NOT_OPEN`                                            |
-| `GET /transactions`          | `?type=charge\|purchase&limit=30&cursor=…` → `200` `{ "items": [거래, …], "summary", "nextCursor" }` · `400`                                                 |
-| `POST /credits/charge`       | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중(pending)인 내 요청이 있으면 `200` 그 요청 · 같은 키에 다른 금액이면 `422` |
-| `GET /credits/charge/{id}`   | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                                                         |
-| `GET /admin/classes`         | 백오피스 세션 → `200` `{ "items": [반, …] }` (배정 인원 · 부스 · 반장) · `?grade=2` · 관리자 · 선생님만                                                      |
-| `GET /admin/members`         | `?page=1&size=20&classId=8&q=2214&status=verified&accountType=student` → `200` `{ page, size, total, stats, items }` · `400`                                 |
-| `POST /admin/members/verify` | 본문 `{ "userIds": [1051, 1052] }` → `200` `{ "verified": 2, "alreadyVerified": 1 }` · CSRF 필요 · `400`                                                     |
-| `GET /admin/members/export`  | `200` `text/csv` (BOM · 한국어 헤더) — 목록과 같은 필터                                                                                                      |
-| `GET /admin/settings`        | `200` 바자회 설정 (기간 · 앱 공개 · 입금 계좌 · 입금자명 규칙 · 한도 · QR 정책 · 수정자) · 백오피스 세션 + 관리자 · 선생님만 (`403` `NOT_ADMIN`)             |
-| `PATCH /admin/settings`      | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                  |
-| `GET /admin/group-mapping`   | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                   |
-| `PUT /admin/group-mapping`   | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`  |
-| `GET /pay/qr/{code}`         | `200` 결제 화면 정보(부스 · 메뉴 · 내 잔액) · `?src=print`·`board` · 모르는 QR 은 `404` `QR_INVALID`                                                         |
-| `POST /payments`             | 본문 `{ qrCode, source, items, clientTotal }` + `Idempotency-Key` → `200` 영수증 · 잔액 부족 `409` `INSUFFICIENT_CREDIT`                                     |
-| `GET /payments/{id}`         | `200` 결제 상세(영수증 + 상태 · 출처 · 환불 시각) · 내 결제가 아니면 `404`                                                                                   |
-| `GET /admin/admins`          | 백오피스 세션 → `200` `{ "items": [계정, …] }` (id 순 · `scope` 는 `GET /admin/me` 와 같은 모양) · **관리자만** (`403` `NOT_ADMIN`)                          |
-| `POST /admin/admins`         | 본문 `{ "email", "name", "role", "scope", "userId" }` → `201` 만든 계정 · 이메일이 겹치면 `409` `CONFLICT`                                                   |
-| `PATCH /admin/admins/{id}`   | 본문 `{ "name": "김민정" }` 처럼 바꿀 값만 → `200` 바뀐 계정 · 없으면 `404` · 마지막 관리자를 내리면 `409` `CONFLICT`                                        |
-| `DELETE /admin/admins/{id}`  | `204` 본문 없음 · 없으면 `404` · 마지막 관리자 · 자기 계정이면 `409` `CONFLICT`                                                                              |
-| `POST /boards/connect`       | 본문 `{ "boothCode": "483920" }` → `200` `{ "token": "…", "boothId": 23 }` · 없는 부스 코드면 `404` · 시도가 너무 많으면 `429` `RATE_LIMITED` |
+| 요청                         | 응답                                                                                                                                                                            |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`                | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                                                                                    |
+| `GET /app-versions`          | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                                                                                     |
+| `GET /app-versions/latest`   | `200` 지금 앱 버전 · 없으면 `404`                                                                                                                                               |
+| `GET /app-versions/:id`      | `200` 앱 버전 · 없으면 `404`                                                                                                                                                    |
+| `POST /app-versions`         | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                                                                                   |
+| `PATCH /app-versions/:id`    | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                                                                                  |
+| `POST /auth/social`          | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양)                                                         |
+| `POST /auth/refresh`         | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                                                                        |
+| `POST /auth/logout`          | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                                                                               |
+| `GET /uploads/<경로>`        | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                                                                                     |
+| `GET /booths/{id}`           | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                                                                            |
+| `GET /booths/{id}/menus`     | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                                                                                  |
+| `GET /booths/map`            | `200` `{ "floorId", "markers": [마커, …] }` · 인증 필요 · `floorId`(선택)로 층을 고르고 `x` · `y` · `myFloorId` 를 보내면 거리 · 도보 시간 포함                                 |
+| `GET /booths/locations`      | `200` `{ "buildings": [건물, …] }` (건물 → 층 → 구역) · 앱 토큰 또는 백오피스 세션                                                                                              |
+| `GET /me/credit`             | `200` `{ "balance": 12400, "used": 17600, "pendingChargeAmount": 0, "asOf": "…" }` · `401` · `503` `APP_NOT_OPEN`                                                               |
+| `GET /transactions`          | `?type=charge\|purchase&limit=30&cursor=…` → `200` `{ "items": [거래, …], "summary", "nextCursor" }` · `400`                                                                    |
+| `POST /credits/charge`       | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중(pending)인 내 요청이 있으면 `200` 그 요청 · 같은 키에 다른 금액이면 `422`                    |
+| `GET /credits/charge/{id}`   | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                                                                            |
+| `GET /admin/classes`         | 백오피스 세션 → `200` `{ "items": [반, …] }` (배정 인원 · 부스 · 반장) · `?grade=2` · 관리자 · 선생님만                                                                         |
+| `GET /admin/members`         | `?page=1&size=20&classId=8&q=2214&status=verified&accountType=student` → `200` `{ page, size, total, stats, items }` · `400`                                                    |
+| `POST /admin/members/verify` | 본문 `{ "userIds": [1051, 1052] }` → `200` `{ "verified": 2, "alreadyVerified": 1 }` · CSRF 필요 · `400`                                                                        |
+| `GET /admin/members/export`  | `200` `text/csv` (BOM · 한국어 헤더) — 목록과 같은 필터                                                                                                                         |
+| `GET /admin/settings`        | `200` 바자회 설정 (기간 · 앱 공개 · 입금 계좌 · 입금자명 규칙 · 한도 · QR 정책 · 수정자) · 백오피스 세션 + 관리자 · 선생님만 (`403` `NOT_ADMIN`)                                |
+| `PATCH /admin/settings`      | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                                     |
+| `GET /admin/group-mapping`   | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                                      |
+| `PUT /admin/group-mapping`   | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`                     |
+| `GET /pay/qr/{code}`         | `200` 결제 화면 정보(부스 · 메뉴 · 내 잔액) · `?src=print`·`board` · 모르는 QR 은 `404` `QR_INVALID`                                                                            |
+| `POST /payments`             | 본문 `{ qrCode, source, items, clientTotal }` + `Idempotency-Key` → `200` 영수증 · 잔액 부족 `409` `INSUFFICIENT_CREDIT`                                                        |
+| `GET /payments/{id}`         | `200` 결제 상세(영수증 + 상태 · 출처 · 환불 시각) · 내 결제가 아니면 `404`                                                                                                      |
+| `GET /admin/admins`          | 백오피스 세션 → `200` `{ "items": [계정, …] }` (id 순 · `scope` 는 `GET /admin/me` 와 같은 모양) · **관리자만** (`403` `NOT_ADMIN`)                                             |
+| `POST /admin/admins`         | 본문 `{ "email", "name", "role", "scope", "userId" }` → `201` 만든 계정 · 이메일이 겹치면 `409` `CONFLICT`                                                                      |
+| `PATCH /admin/admins/{id}`   | 본문 `{ "name": "김민정" }` 처럼 바꿀 값만 → `200` 바뀐 계정 · 없으면 `404` · 마지막 관리자를 내리면 `409` `CONFLICT`                                                           |
+| `DELETE /admin/admins/{id}`  | `204` 본문 없음 · 없으면 `404` · 마지막 관리자 · 자기 계정이면 `409` `CONFLICT`                                                                                                 |
+| `POST /boards/connect`       | 본문 `{ "boothCode": "483920" }` → `200` `{ "token": "…", "boothId": 23 }` · 없는 부스 코드면 `404` · 시도가 너무 많으면 `429` `RATE_LIMITED`                                   |
 | `GET /boards/me`             | `Authorization: Board <token>` → `200` `{ "booth", "menus", "orderingPaused", "pausedAt", "closesAt", "popularMenuIds", "orderQrValue" }` · 기기 토큰이 없거나 폐기됐으면 `401` |
-| 없는 경로                    | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                            |
-| 잘못된 본문                  | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                            |
+| 없는 경로                    | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                                               |
+| 잘못된 본문                  | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                                               |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
 
@@ -327,10 +327,10 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - `POST /admin/admins` — 본문 `{ email, name?, role, scope?, userId? }` → `201` 만든 계정.
   - `role` 은 **`admin` · `teacher` 만** 받아요. 반장(`class_leader`) 계정은 반장 지정(SRV-38) 트랜잭션에서만 만들어요. (`400 VALIDATION_FAILED`, `fields.role` — ERD 규칙 31 · 45, WEB-32)
   - `email` 은 소문자로 저장하는 로그인 키예요. 살아 있는 계정과 겹치면 `409 CONFLICT` 예요.
-  - **관리자 · 선생님은 범위 · 검토 권한이 항상 전체**예요. (SRV-10) 그래서 `scope.all` · `canReviewPayments` · `canReviewCharges` 를 `false` 로 보내면 `400 VALIDATION_FAILED` (`fields.scope.all` 등) 로 저장을 막고, 저장값은 항상 `true` 예요.
+  - **관리자 · 선생님은 범위 · 검토 권한이 항상 전체**예요. (SRV-10) API 문서(POST 설명)대로 `scope.all` · `canReviewPayments` · `canReviewCharges` 는 boolean 이고, `false` 를 보내도 400 으로 막지 않고 역할에 맞게 `true` 로 정규화해 저장 · 응답해요.
   - `userId`(앱 회원 연결)는 역할과 상관없이 **사용자당 살아 있는 계정 하나**예요. (ERD 규칙 45) 없는 · 탈퇴한 회원이면 `400` (`fields.userId`), 이미 연결된 회원이면 `409 CONFLICT` 예요. 이 검사는 **설정 행을 잠근 뒤 같은 트랜잭션**에서 해요.
   - `scope.boothIds` 는 담당 부스 id 배열이에요. 중복은 빼고 오름차순으로 저장하고, 없거나 지운 부스가 섞여 있으면 `400` (`fields.scope.boothIds`) 예요. 보낸 담당 부스는 관리 기록(`admin_account.create`)에 남지만, 선생님의 실제 권한은 전체라 응답 `scope.boothIds` 는 빈 배열이에요.
-- `PATCH /admin/admins/{id}` — 보낸 값만 바꿔요. `scope.boothIds` 를 보내면 담당 부스를 **통째로 교체**해요. (빠진 부스 매핑은 `deleted_at` 만 채워 이력으로 남겨요) 없는 계정은 `404 NOT_FOUND`, 이메일이 겹치면 `409 CONFLICT`, 반장 역할로 바꾸거나 반장 계정의 역할을 바꾸려 하면 `400 VALIDATION_FAILED`(`fields.role`) 예요.
+- `PATCH /admin/admins/{id}` — 보낸 값만 바꿔요. `scope.boothIds` 를 보내면 담당 부스를 **통째로 교체**해요. (빠진 부스 매핑은 `deleted_at` 만 채워 이력으로 남겨요) 없는 계정은 `404 NOT_FOUND`, 이메일이 겹치면 `409 CONFLICT`, 반장 역할로 바꾸거나 반장 계정의 역할을 바꾸려 하면 `400 VALIDATION_FAILED`(`fields.role`) 예요. 기존 반장 계정은 역할을 생략해도 회원 연결(`userId`) · 담당 부스(`scope.boothIds`)를 바꿀 수 없어요. (`400`, `fields.userId` · `fields.scope.boothIds` — 그 값은 반장 지정(SRV-38)이 관리해요) 이름만 고치는 수정은 연결 · 권한을 그대로 두고 통과해요.
 - `DELETE /admin/admins/{id}` — `204`(본문 없음). 계정을 soft delete 하고 담당 범위 매핑도 함께 지우며, **그 계정의 백오피스 세션도 지워요.** (Redis)
   - **마지막 관리자**는 지울 수도, 관리자 역할에서 내릴 수도 없어요. (`409 CONFLICT`)
   - **자기 계정**은 지울 수 없어요. (`409 CONFLICT` — 스스로 잠기지 않게)
