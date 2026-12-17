@@ -63,45 +63,49 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 
 ## API
 
-| 요청                         | 응답                                                                                                                                                                            |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health`                | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                                                                                    |
-| `GET /app-versions`          | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                                                                                     |
-| `GET /app-versions/latest`   | `200` 지금 앱 버전 · 없으면 `404`                                                                                                                                               |
-| `GET /app-versions/:id`      | `200` 앱 버전 · 없으면 `404`                                                                                                                                                    |
-| `POST /app-versions`         | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                                                                                   |
-| `PATCH /app-versions/:id`    | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                                                                                  |
-| `POST /auth/social`          | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양)                                                         |
-| `POST /auth/refresh`         | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                                                                        |
-| `POST /auth/logout`          | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                                                                               |
-| `GET /uploads/<경로>`        | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                                                                                     |
-| `GET /booths/{id}`           | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                                                                            |
-| `GET /booths/{id}/menus`     | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                                                                                  |
-| `GET /booths/map`            | `200` `{ "floorId", "markers": [마커, …] }` · 인증 필요 · `floorId`(선택)로 층을 고르고 `x` · `y` · `myFloorId` 를 보내면 거리 · 도보 시간 포함                                 |
-| `GET /booths/locations`      | `200` `{ "buildings": [건물, …] }` (건물 → 층 → 구역) · 앱 토큰 또는 백오피스 세션                                                                                              |
-| `GET /me/credit`             | `200` `{ "balance": 12400, "used": 17600, "pendingChargeAmount": 0, "asOf": "…" }` · `401` · `503` `APP_NOT_OPEN`                                                               |
-| `GET /transactions`          | `?type=charge\|purchase&limit=30&cursor=…` → `200` `{ "items": [거래, …], "summary", "nextCursor" }` · `400`                                                                    |
-| `POST /credits/charge`       | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중(pending)인 내 요청이 있으면 `200` 그 요청 · 같은 키에 다른 금액이면 `422`                    |
-| `GET /credits/charge/{id}`   | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                                                                            |
-| `GET /admin/classes`         | 백오피스 세션 → `200` `{ "items": [반, …] }` (배정 인원 · 부스 · 반장) · `?grade=2` · 관리자 · 선생님만                                                                         |
-| `GET /admin/members`         | `?page=1&size=20&classId=8&q=2214&status=verified&accountType=student` → `200` `{ page, size, total, stats, items }` · `400`                                                    |
-| `POST /admin/members/verify` | 본문 `{ "userIds": [1051, 1052] }` → `200` `{ "verified": 2, "alreadyVerified": 1 }` · CSRF 필요 · `400`                                                                        |
-| `GET /admin/members/export`  | `200` `text/csv` (BOM · 한국어 헤더) — 목록과 같은 필터                                                                                                                         |
-| `GET /admin/settings`        | `200` 바자회 설정 (기간 · 앱 공개 · 입금 계좌 · 입금자명 규칙 · 한도 · QR 정책 · 수정자) · 백오피스 세션 + 관리자 · 선생님만 (`403` `NOT_ADMIN`)                                |
-| `PATCH /admin/settings`      | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                                     |
-| `GET /admin/group-mapping`   | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                                      |
-| `PUT /admin/group-mapping`   | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`                     |
-| `GET /pay/qr/{code}`         | `200` 결제 화면 정보(부스 · 메뉴 · 내 잔액) · `?src=print`·`board` · 모르는 QR 은 `404` `QR_INVALID`                                                                            |
-| `POST /payments`             | 본문 `{ qrCode, source, items, clientTotal }` + `Idempotency-Key` → `200` 영수증 · 잔액 부족 `409` `INSUFFICIENT_CREDIT`                                                        |
-| `GET /payments/{id}`         | `200` 결제 상세(영수증 + 상태 · 출처 · 환불 시각) · 내 결제가 아니면 `404`                                                                                                      |
-| `GET /admin/admins`          | 백오피스 세션 → `200` `{ "items": [계정, …] }` (id 순 · `scope` 는 `GET /admin/me` 와 같은 모양) · **관리자만** (`403` `NOT_ADMIN`)                                             |
-| `POST /admin/admins`         | 본문 `{ "email", "name", "role", "scope", "userId" }` → `201` 만든 계정 · 이메일이 겹치면 `409` `CONFLICT`                                                                      |
-| `PATCH /admin/admins/{id}`   | 본문 `{ "name": "김민정" }` 처럼 바꿀 값만 → `200` 바뀐 계정 · 없으면 `404` · 마지막 관리자를 내리면 `409` `CONFLICT`                                                           |
-| `DELETE /admin/admins/{id}`  | `204` 본문 없음 · 없으면 `404` · 마지막 관리자 · 자기 계정이면 `409` `CONFLICT`                                                                                                 |
-| `POST /boards/connect`       | 본문 `{ "boothCode": "483920" }` → `200` `{ "token": "…", "boothId": 23 }` · 없는 부스 코드면 `404` · 시도가 너무 많으면 `429` `RATE_LIMITED`                                   |
-| `GET /boards/me`             | `Authorization: Board <token>` → `200` `{ "booth", "menus", "orderingPaused", "pausedAt", "closesAt", "popularMenuIds", "orderQrValue" }` · 기기 토큰이 없거나 폐기됐으면 `401` |
-| 없는 경로                    | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                                               |
-| 잘못된 본문                  | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                                               |
+| 요청                               | 응답                                                                                                                                                                            |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`                      | `200` `{ "status": "ok", "db": "ok", "time": "2026-10-17T09:00:00.000Z" }` · DB 실패면 `503`                                                                                    |
+| `GET /app-versions`                | `200` `{ "items": [앱 버전, …] }` (최근 순)                                                                                                                                     |
+| `GET /app-versions/latest`         | `200` 지금 앱 버전 · 없으면 `404`                                                                                                                                               |
+| `GET /app-versions/:id`            | `200` 앱 버전 · 없으면 `404`                                                                                                                                                    |
+| `POST /app-versions`               | 본문 `{ "version": "1.2.0", "forceUpdate": true }` → `201` 앱 버전 · 같은 버전이 있으면 `409`                                                                                   |
+| `PATCH /app-versions/:id`          | 본문 `{ "forceUpdate": false }` 처럼 바꿀 값만 → `200` 앱 버전                                                                                                                  |
+| `POST /auth/social`                | 본문 `{ "provider": "google", "token": "…", "platform": "android" }` → `200` 토큰 · `user` (GET /users/me 와 같은 모양)                                                         |
+| `POST /auth/refresh`               | 본문 `{ "refreshToken": "…" }` → `200` 새 토큰 · 만료 · 폐기됐으면 `401`                                                                                                        |
+| `POST /auth/logout`                | 본문 `{ "refreshToken": "…" }` → `204` (이미 폐기된 토큰도 `204`)                                                                                                               |
+| `GET /uploads/<경로>`              | 이미지 파일 그대로 (`jpg` · `jpeg` · `png` · `webp` · `gif`) · 없으면 `404`                                                                                                     |
+| `GET /booths/{id}`                 | `200` 부스 상세 (소개 · 운영진 포함) · 인증 필요 · 없거나 숨김 · 삭제된 부스면 `404`                                                                                            |
+| `GET /booths/{id}/menus`           | `200` `{ "items": [메뉴, …] }` (표시 순서) · `onSale=true`·`false` 판매 중 필터 · 없으면 `404`                                                                                  |
+| `GET /booths/map`                  | `200` `{ "floorId", "markers": [마커, …] }` · 인증 필요 · `floorId`(선택)로 층을 고르고 `x` · `y` · `myFloorId` 를 보내면 거리 · 도보 시간 포함                                 |
+| `GET /booths/locations`            | `200` `{ "buildings": [건물, …] }` (건물 → 층 → 구역) · 앱 토큰 또는 백오피스 세션                                                                                              |
+| `GET /me/credit`                   | `200` `{ "balance": 12400, "used": 17600, "pendingChargeAmount": 0, "asOf": "…" }` · `401` · `503` `APP_NOT_OPEN`                                                               |
+| `GET /transactions`                | `?type=charge\|purchase&limit=30&cursor=…` → `200` `{ "items": [거래, …], "summary", "nextCursor" }` · `400`                                                                    |
+| `POST /credits/charge`             | 본문 `{ "amount": 10000 }` + `Idempotency-Key` → `201` 새 충전 요청 · 이미 대기 중(pending)인 내 요청이 있으면 `200` 그 요청 · 같은 키에 다른 금액이면 `422`                    |
+| `GET /credits/charge/{id}`         | `200` 충전 요청 상태 · 없거나 내 요청이 아니면 `404`                                                                                                                            |
+| `GET /admin/classes`               | 백오피스 세션 → `200` `{ "items": [반, …] }` (배정 인원 · 부스 · 반장) · `?grade=2` · 관리자 · 선생님만                                                                         |
+| `GET /admin/members`               | `?page=1&size=20&classId=8&q=2214&status=verified&accountType=student` → `200` `{ page, size, total, stats, items }` · `400`                                                    |
+| `POST /admin/members/verify`       | 본문 `{ "userIds": [1051, 1052] }` → `200` `{ "verified": 2, "alreadyVerified": 1 }` · CSRF 필요 · `400`                                                                        |
+| `GET /admin/members/export`        | `200` `text/csv` (BOM · 한국어 헤더) — 목록과 같은 필터                                                                                                                         |
+| `GET /admin/settings`              | `200` 바자회 설정 (기간 · 앱 공개 · 입금 계좌 · 입금자명 규칙 · 한도 · QR 정책 · 수정자) · 백오피스 세션 + 관리자 · 선생님만 (`403` `NOT_ADMIN`)                                |
+| `PATCH /admin/settings`            | 본문 `{ "eventName": "2026 디지텍 바자회" }` 처럼 바꿀 값만 → `200` 바뀐 설정 · 관리 기록 `settings.update`                                                                     |
+| `GET /admin/group-mapping`         | `200` `{ "classGroups": [반 그룹, …], "teacherGroups": [선생님 그룹, …] }`                                                                                                      |
+| `PUT /admin/group-mapping`         | 본문 `{ "classGroups": [{ "classId": 8, "groupEmail": "sdh2503@sdh.hs.kr" }] }` → `200` 바뀐 연결 · 바뀐 것마다 `google_group.create` · `update` · `delete`                     |
+| `GET /pay/qr/{code}`               | `200` 결제 화면 정보(부스 · 메뉴 · 내 잔액) · `?src=print`·`board` · 모르는 QR 은 `404` `QR_INVALID`                                                                            |
+| `POST /payments`                   | 본문 `{ qrCode, source, items, clientTotal }` + `Idempotency-Key` → `200` 영수증 · 잔액 부족 `409` `INSUFFICIENT_CREDIT`                                                        |
+| `GET /payments/{id}`               | `200` 결제 상세(영수증 + 상태 · 출처 · 환불 시각) · 내 결제가 아니면 `404`                                                                                                      |
+| `GET /admin/admins`                | 백오피스 세션 → `200` `{ "items": [계정, …] }` (id 순 · `scope` 는 `GET /admin/me` 와 같은 모양) · **관리자만** (`403` `NOT_ADMIN`)                                             |
+| `POST /admin/admins`               | 본문 `{ "email", "name", "role", "scope", "userId" }` → `201` 만든 계정 · 이메일이 겹치면 `409` `CONFLICT`                                                                      |
+| `PATCH /admin/admins/{id}`         | 본문 `{ "name": "김민정" }` 처럼 바꿀 값만 → `200` 바뀐 계정 · 없으면 `404` · 마지막 관리자를 내리면 `409` `CONFLICT`                                                           |
+| `DELETE /admin/admins/{id}`        | `204` 본문 없음 · 없으면 `404` · 마지막 관리자 · 자기 계정이면 `409` `CONFLICT`                                                                                                 |
+| `GET /admin/payments`              | `?page=1&size=20&date=2026-10-23&boothId=23&source=board&refunded=false&q=2205` → `200` `{ page, size, total, stats, items }` · 반장은 자기 부스만 · `400`                      |
+| `GET /admin/payments/ranking`      | `?date=2026-10-23` (생략하면 바자회 전체 기간 · `date` 는 `null`) → `200` `{ "date", "items": [{ rank, boothId, boothName, paymentCount, amount }] }` · 관리자 · 선생님만       |
+| `POST /admin/payments/{id}/refund` | 본문 `{ "reason": "잘못 결제" }`(본문 · 사유 모두 선택) → `200` 환불한 결제 + `refund` · CSRF 필요 · 이미 환불 / 환불 기간 지남은 `409` `CONFLICT`                              |
+| `GET /admin/payments/export`       | `200` `text/csv` (BOM · 한국어 헤더) — 목록과 같은 필터의 **전체** 결과(상한 없음)                                                                                              |
+| `POST /boards/connect`             | 본문 `{ "boothCode": "483920" }` → `200` `{ "token": "…", "boothId": 23 }` · 없는 부스 코드면 `404` · 시도가 너무 많으면 `429` `RATE_LIMITED`                                   |
+| `GET /boards/me`                   | `Authorization: Board <token>` → `200` `{ "booth", "menus", "orderingPaused", "pausedAt", "closesAt", "popularMenuIds", "orderQrValue" }` · 기기 토큰이 없거나 폐기됐으면 `401` |
+| 없는 경로                          | `404` `{ "code": "NOT_FOUND", "message": "..." }`                                                                                                                               |
+| 잘못된 본문                        | `400` `INVALID_JSON` · `413` `PAYLOAD_TOO_LARGE` · `415` `UNSUPPORTED_MEDIA_TYPE`                                                                                               |
 
 앱 버전 모양: `{ "id": 1, "version": "1.2.0", "forceUpdate": true, "createdAt": "…", "updatedAt": "…" }`. 본문이 틀리면 `400` `VALIDATION_FAILED`.
 
@@ -366,6 +370,28 @@ DB 쪽(SQL · 마이그레이션 · 저장소)을 바꿨다면 `npm run test:db`
 - 응답(201): `{ "id": 12, "userId": 1042, "amount": -5000, "reason": "같은 입금으로 두 번 승인된 충전 정정", "balanceBefore": 17400, "balanceAfter": 12400, "adjustedBy": { "adminId": 1, "name": "정하늘" }, "adjustedAt": "2026-10-23T02:20:00.000Z" }`. `id` 는 원장 항목 id, `adjustedAt` 은 그 원장 행의 `created_at` 이에요. `adjustedBy.name` 은 **항상 문자열**이에요. 관리자 계정(`admin_accounts.name`)은 이름이 없을 수 있지만(DB 컬럼은 nullable), 그때는 세션으로 확인한 관리자 이메일을 대신 넣어요.
 - 없는 회원 · 탈퇴한 회원은 `404` `NOT_FOUND`, 차감액이 잔액보다 크면 `409` `INSUFFICIENT_CREDIT` (`balance` · `total` · `shortfall`) 이고, 이때는 원장 · 잔액 · 관리 기록 어디에도 아무것도 남지 않아요.
 - 한 번의 호출이 **트랜잭션 하나**예요. 잔액 · 원장(`adjustment` 한 줄)은 SRV-44 공통 함수(`recordAdjustmentInTransaction`)가 처리하고, 같은 트랜잭션에서 관리 기록(`credit.adjust`, 바꾸기 전 · 뒤 잔액 · 사유 · 요청 ID)을 남겨요. (SRV-14) 그래서 원장에만 남고 관리 기록이 빠지는 상태가 되지 않아요.
+
+### 결제 내역 · 집계 · 환불 (SRV-41)
+
+네 API 모두 백오피스 세션(`sid` 쿠키)이 필요해요. 쿠키가 없거나 세션이 만료 · 막힌 계정이면 `401` `UNAUTHORIZED` 예요. (SRV-06 · SRV-33)
+
+- **역할 · 범위**: 관리자 · 선생님은 모든 부스, 반장은 자기 반 부스 결제만 볼 수 있어요. 다른 부스를 `boothId` 로 콕 집으면 `403` `FORBIDDEN` 이에요. 순위(`/ranking`)는 관리자 · 선생님만(`403` `NOT_ADMIN`) 이에요.
+- **환불 권한**: 관리자 · 결제 검토 권한자(`canReviewPayments`)는 모든 부스 결제를, 그 부스 담당 선생님 · 반장은 **자기 부스** 결제만 환불할 수 있어요. (ERD `payment_refunds` 처리자) 다른 부스는 `403` `FORBIDDEN` 이고, 반장 플래그가 꺼져 담당 부스가 없으면 `403` 이에요.
+- 쿼리는 첨부 `openapi.yaml` 의 요청 파라미터를 그대로 따라요.
+  - `date`: 결제일(`payments.business_date`, 한국 날짜 `YYYY-MM-DD`) — 목록은 보내지 않으면 **오늘**이에요.
+  - `page` · `size`: 기본 1 페이지 · 20건, `size` 는 1~100.
+  - `boothId`: 부스로 걸러요.
+  - `source`: `print`(인쇄 QR) · `board`(메뉴판 QR).
+  - `refunded`: `true`(환불한 결제) · `false`(환불하지 않은 결제).
+  - `q`: **학번 또는 결제 번호** 검색(20자까지). 숫자로 보내면 결제 번호도 함께 찾아요.
+- `GET /admin/payments` — `{ page, size, total, stats, items }` 이에요. `stats` 는 목록 · CSV · `total` 과 **같은 필터**로 세요. `{ "count": 97, "amount": 312600, "boardRatio": 0.64, "refundCount": 2 }` — `count` · `amount` 는 완료 결제 수 · 금액, `boardRatio` 는 완료 결제 중 메뉴판 QR(`source = 'board'`) 비율(0~1, 소수 둘째 자리, 결제가 없으면 `0`), `refundCount` 는 환불 결제 수예요. `refunded=true` 로 거르면 완료 결제가 없어 `count` · `amount` · `boardRatio` 가 `0` 이에요.
+- 한 줄은 `{ id, no, booth: { id, name }, buyer: { userId, name, studentNo, className }, items: [{ menuId, name, unitPrice, quantity, amount }], total, paidAt, status, source, refundedAt, refundedBy }` 이에요. 메뉴는 **결제 당시 이름 · 단가**(`payment_items`)이고, `no` 는 부스별 일일 결제 번호, `paidAt` · `refundedAt` 은 UTC ISO 8601 이에요. 반 정보가 없는 방문객은 `studentNo` · `className` 이 `null` 이에요. `refundedBy` 는 환불한 관리자 `{ adminId, name }` 이고 환불 전에는 `null` 이에요. (이름이 없는 관리자 계정이면 이메일)
+- `GET /admin/payments/ranking` — **완료** 결제만 부스별로 모아 금액 큰 순 → 결제 많은 순으로 `rank` 를 1부터 붙여요. (환불된 결제는 빠져요) `date` 를 보내면 그날, 보내지 않으면 **바자회 전체 기간**(`GET /admin/settings` 의 행사 기간)을 집계하고 응답 `date` 는 `null` 이에요.
+- `POST /admin/payments/{id}/refund` — 본문은 선택이고(`requestBody.required: false`), `{ "reason": "잘못 결제" }` 의 사유도 선택(200자까지)이에요. 본문 없이 보내면 사유 없이 환불해요. Origin · `X-CSRF-Token` 이 필요해요. 한 번의 호출이 **트랜잭션 하나**예요. (서버 규칙 1 · 15) 사용자 행 → 결제 행 순서로 잠그고 `payments.status = 'refunded'` → `payment_refunds` 한 줄 → 원장 `refund` 한 줄 · 잔액 복원(SRV-44 `recordRefundInTransaction`) → 관리 기록 `payment.refund` 를 같은 트랜잭션에서 해요. 그래서 환불됐는데 크레딧이 안 돌아오거나, 원장만 남고 기록이 빠지는 상태가 되지 않아요.
+  - 없는 결제는 `404` `NOT_FOUND`, 이미 환불한 결제와 **환불 가능 기간이 지난 결제**는 `409` `CONFLICT` 예요.
+  - 환불 가능 기간은 설정의 `refundWindowHours`(`GET /admin/settings`, 기본 24시간)예요. `paid_at + 기간` 이 지난 결제는 환불하지 않아요. (`0` 을 제한 없음으로 보는 예외는 없어요 — 기간 0시간으로 계산해요) `409` 에는 `paidAt` · `refundableUntil` 이 함께 나가요.
+  - 응답은 목록 한 줄과 같은 모양에 `refund: { id, adminId, name, reason, refundedAt, balanceAfter }` 를 더해 돌려줘요. (API 문서 응답이 `total` 뒤가 잘려 있어서 이렇게 정했어요 — PR 본문 확인 요청) `name` 은 관리자 이름이고, 이름이 없는 계정이면 이메일이에요.
+- `GET /admin/payments/export` — 목록과 같은 필터의 **전체** 결과를 `text/csv` 로 내려줘요. 상한이 없어서 `PAYMENTS_EXPORT_BATCH_SIZE`(1,000)건씩 나눠 읽어 끝까지 이어 붙여요. 맨 앞에 BOM(`\uFEFF`), 줄바꿈은 CRLF 라서 엑셀에서 한글이 깨지지 않고, 한 결제의 메뉴는 `타코야끼 8알 × 2 · 라무네` 처럼 한 칸에 모여요. 파일 이름은 오늘(한국 날짜) `payments-2026-10-23.csv` 이에요.
 
 ## 폴더 구조
 
