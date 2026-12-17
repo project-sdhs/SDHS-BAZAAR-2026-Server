@@ -1,4 +1,4 @@
-import type { AdminAccount } from '../models/admin-account.model.js';
+import type { AdminScopeSource } from '../models/admin-account.model.js';
 import type { AdminCapability, AdminScope } from '../models/admin-scope.model.js';
 import type { SchoolMember } from '../models/school-member.model.js';
 import * as appScopeRepository from '../repositories/app-scope.repository.js';
@@ -36,7 +36,7 @@ async function findLinkedMember(userId: number | null): Promise<SchoolMember | n
  *
  * 역할별로 할 수 있는 동작(읽기 · 쓰기, 담임 외 반 등)은 이 범위 위에서 라우터가 정해요. (예: SRV-10)
  */
-export async function computeAdminScope(account: AdminAccount): Promise<AdminScope> {
+export async function computeAdminScope(account: AdminScopeSource): Promise<AdminScope> {
   const hasFullScope = account.role === 'admin' || account.role === 'teacher';
   const canReviewPayments = hasFullScope || account.canReviewPayments;
   const canReviewCharges = hasFullScope || account.canReviewCharges;

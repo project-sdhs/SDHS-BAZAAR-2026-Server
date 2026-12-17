@@ -1,5 +1,6 @@
 import { Router } from 'express';
 
+import { adminAccountRouter } from './admin-account.routes.js';
 import { adminAuthRouter } from './admin-auth.routes.js';
 import { adminCreditRouter } from './admin-credit.routes.js';
 import { adminMemberRouter } from './admin-member.routes.js';
@@ -32,6 +33,9 @@ router.use('/users', usersRouter);
 // 백오피스 인증 (SRV-33)
 // `/admin/auth/google` · `/admin/auth/logout` · `/admin/me` 는 앞에 `/admin` 이 붙어 있어서 루트에 붙여요.
 router.use(adminAuthRouter);
+
+// 관리자 계정 관리 (SRV-43) — `/admin/admins`
+router.use('/admin', adminAccountRouter);
 
 // 반 인원 · 캐셔 지정 · 학생 확인 (SRV-29)
 router.use('/classes', classMemberRouter);
