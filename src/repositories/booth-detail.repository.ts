@@ -13,6 +13,7 @@ import type {
   BoothType,
 } from '../models/booth-detail.model.js';
 import { computeBoothStatus } from '../services/booth-operation.service.js';
+import { SELECT_BOOTH } from './booth-select.js';
 
 /**
  * SRV-23: 부스 상세 · 메뉴 조회 저장소.
@@ -70,47 +71,8 @@ interface IdRow extends RowDataPacket {
   id: number;
 }
 
-/** 목록과 상세가 공유하는 부스, 반, 위치 조회. */
-export const SELECT_BOOTH = `
-  SELECT
-    b.id,
-    b.name,
-    c.id AS class_id,
-    c.grade AS class_grade,
-    c.class_no,
-    b.category,
-    b.type,
-    b.manual_status,
-    b.ordering_paused,
-    b.description,
-    b.image_url,
-    TIME_FORMAT(b.open_time, '%H:%i') AS open_time,
-    TIME_FORMAT(b.close_time, '%H:%i') AS close_time,
-    TIME_FORMAT(b.open_time, '%H:%i:%s') AS open_time_seconds,
-    TIME_FORMAT(b.close_time, '%H:%i:%s') AS close_time_seconds,
-    b.min_price,
-    b.menu_count,
-    f.id AS floor_id,
-    bd.name AS building_name,
-    f.level AS floor_level,
-    z.name AS zone_name,
-    f.label AS floor_label,
-    bl.x AS location_x,
-    bl.y AS location_y
-  FROM booths b
-  LEFT JOIN classes c
-    ON c.id = b.class_id AND c.deleted_at IS NULL
-  LEFT JOIN (
-    SELECT booth_id, MAX(id) AS location_id
-    FROM booth_locations
-    WHERE deleted_at IS NULL
-    GROUP BY booth_id
-  ) latest_location ON latest_location.booth_id = b.id
-  LEFT JOIN booth_locations bl ON bl.id = latest_location.location_id
-  LEFT JOIN floors f ON f.id = bl.floor_id AND f.deleted_at IS NULL
-  LEFT JOIN buildings bd ON bd.id = f.building_id AND bd.deleted_at IS NULL
-  LEFT JOIN zones z ON z.id = bl.zone_id AND z.deleted_at IS NULL
-`;
+// 목록 · 상세가 쓰는 부스 조회 SQL 은 백오피스 부스 관리(SRV-34)도 같이 써서 booth-select.ts 에 뒀어요.
+export { SELECT_BOOTH };
 
 /** 반장 · 캐셔. 반장은 반(school_members.class_id)으로, 캐셔는 부스 지정으로 찾아요. */
 const SELECT_STAFF = `

@@ -2,6 +2,8 @@ import { Router } from 'express';
 
 import { adminAccountRouter } from './admin-account.routes.js';
 import { adminAuthRouter } from './admin-auth.routes.js';
+// 부스 관리 (SRV-34)
+import { adminBoothRouter } from './admin-booth.routes.js';
 import { adminCreditRouter } from './admin-credit.routes.js';
 import { adminMemberRouter } from './admin-member.routes.js';
 import { adminSettingsRouter } from './admin-settings.routes.js';
@@ -58,6 +60,10 @@ router.use('/booths', boothMapRouter);
 
 // 부스 운영 · 메뉴 관리 · 결제 내역 (SRV-30)
 router.use('/booths', boothOpsRouter);
+
+// 부스 관리 (웹) — 목록 · 만들기 · 상세 · 수정 · 사진 · 캐셔 · QR · QR PDF (SRV-34)
+// 메뉴 관리(SRV-35)도 `/admin/booths` 를 쓰지만 경로가 `/:id/menus…` 라 겹치지 않아요.
+router.use('/admin/booths', adminBoothRouter);
 router.use('/admin/booths', adminMenuRouter);
 
 // 부스 상세 · 메뉴 (SRV-23)

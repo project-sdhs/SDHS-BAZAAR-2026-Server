@@ -30,6 +30,8 @@ export function createApp({ uploadDir = 'uploads' }: AppOptions = {}): Express {
   // 이미지 정적 서빙: uploads/menus/12.webp → GET /uploads/menus/12.webp
   app.use('/uploads', uploadsRouter(uploadDir));
   app.use('/files/menus', uploadsRouter(`${uploadDir}/menus`));
+  // 부스 대표 사진 — POST /admin/booths/{id}/image 가 `/files/booths/<이름>.webp` 로 내려줘요. (SRV-34)
+  app.use('/files/booths', uploadsRouter(`${uploadDir}/booths`));
 
   app.use(router);
 
