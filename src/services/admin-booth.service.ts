@@ -9,6 +9,7 @@ import type { AuditActor } from '../models/audit-log.model.js';
 import type { AdminScope } from '../models/admin-scope.model.js';
 import {
   boothQrValue,
+  BOOTH_CASHIERS_MAX,
   type AdminBoothActiveQr,
   type AdminBoothCashiers,
   type AdminBoothDetail,
@@ -20,6 +21,7 @@ import {
   type UpdateBoothBody,
 } from '../models/admin-booth.model.js';
 import { boardStreamChannel } from '../models/board.model.js';
+import type { BoothStatus } from '../models/booth-detail.model.js';
 import { insertAuditLog } from '../repositories/audit-log.repository.js';
 import * as adminBoothRepository from '../repositories/admin-booth.repository.js';
 import type { AdminBoothRow } from '../repositories/admin-booth.repository.js';
@@ -33,6 +35,7 @@ import {
   NotFoundError,
 } from '../utils/http-error.js';
 import { buildBoothQrPdf } from './booth-qr-pdf.service.js';
+import { computeBoothStatus } from './booth-operation.service.js';
 
 /**
  * SRV-34: 백오피스 부스 관리 서비스
@@ -41,11 +44,13 @@ import { buildBoothQrPdf } from './booth-qr-pdf.service.js';
  *   (다른 부스를 콕 집어 물으면 403 FORBIDDEN — `requireAdminBooth`)
  * - 반장이 바꿀 수 없는 칸(반 · 종류 · 공개 · 운영 상태 · 추천 순서)은 403 FORBIDDEN 이에요.
  * - 부스 만들기 · 사진 · 캐셔 · QR 은 부스 행을 잠그고 한 트랜잭션에서 처리해요.
+ *   잠그는 순서는 설정 행 → (사용자) → 반 → 부스 로 모든 경로가 같아요. (ERD 규칙 2 · 28 · 33)
+ *   캐셔 지정은 지정할 사용자를 `id` 순으로 먼저 잠그고 살아 있는지 확인한 뒤 부스를 잠가요.
  *   관리 기록(booth.create · booth.update · booth.image_update · booth.cashier_update · booth.qr_reissue)을
  *   같은 트랜잭션에 남겨요. (SRV-14)
- * - QR 재발급은 설정 행 → 부스 행 순서로 잠그고(ERD 규칙 28), 이전 QR 전체 이력과 겹치지 않는 코드를
- *   뽑아요. 설정 `block_old_qr` 이 켜져 있으면 이전 QR 을 막아요.
- * - 커밋이 끝난 뒤에만 SSE 를 보내요. (`board:{부스 id}` 의 `qr.reissued` — SRV-17 채널 규칙)
+ * - QR 재발급은 새 QR 을 활성으로, 이전 QR 을 비활성으로 남겨 부스당 활성 QR 을 하나로 유지해요.
+ *   (ERD 규칙 28 — 이전 QR 로 결제할 수 있는지는 설정 `block_old_qr` 이 정해요)
+ * - 커밋이 끝난 뒤에만 SSE 를 보내요. (`board:{부스 id}` 의 `qr.reissued` · `booth.status` — SRV-17 채널 규칙)
  */
 
 /** 요청을 보낸 관리자 (requireAdminSession · loadAdminScope 를 지난 값) */
@@ -176,7 +181,7 @@ function activeQrOf(
   };
 }
 
-/** 부스 상세 (GET /admin/booths/{id} · 만들기 · 수정 응답) */
+/** 부스 상세 (GET /admin/booths/{id} · 만들기 · 수정 응답 — `updatedAt` · `updatedBy`) */
 async function readDetail(
   boothId: number,
   requestOrigin: RequestOrigin,
@@ -197,14 +202,12 @@ async function readDetail(
     ...adminBoothRepository.toAdminBoothListItem(row),
     description: row.description,
     staff,
-    boothCode: row.booth_code,
     board,
     featuredOrder: row.featured_order,
     pausedAt: row.paused_at === null ? null : row.paused_at.toISOString(),
     menus,
     activeQr: activeQrOf(row, qr, requestOrigin),
-    editedAt: row.edited_at.toISOString(),
-    editedBy: adminBoothRepository.toAdminBoothEditor(row),
+    updatedBy: adminBoothRepository.toAdminBoothEditor(row),
   };
 }
 
@@ -216,6 +219,7 @@ export async function listBooths(
   const { total, rows } = await adminBoothRepository.findAdminBooths({
     page: query.page,
     size: query.size,
+    grade: query.grade,
     classId: query.classId,
     hidden: query.hidden,
     q: query.q,
@@ -266,6 +270,9 @@ export async function createBooth(
   }
 
   const boothId = await withTransaction(async (connection) => {
+    // 설정 행을 먼저 잠가요. (ERD 규칙 2 — 설정 행 → 반 → 부스 순서)
+    await lockSingleton(connection);
+
     if (classId !== null) {
       if (!(await adminBoothRepository.lockClass(connection, classId))) {
         throw new BadRequestError({
@@ -367,12 +374,64 @@ const LEADER_LOCKED_FIELDS = [
   'featuredOrder',
 ] as const;
 
+/** 관리 기록에 남길 위치 값 */
+interface LocationSnapshot {
+  floorId: number;
+  zoneId: number | null;
+  x: number;
+  y: number;
+}
+
+/** 수정 전 · 후 비교에 쓰는 부스 값 (바뀐 키만 관리 기록에 남겨요) */
+interface BoothSnapshot {
+  name: string;
+  category: string;
+  type: string;
+  classId: number | null;
+  openTime: string;
+  closeTime: string;
+  hidden: boolean;
+  manualStatus: BoothStatus;
+  featuredOrder: number | null;
+  description: string;
+  location: LocationSnapshot | null;
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** 바뀐 키만 `before` · `after` 에 넣어요. (관리 기록에는 실제로 바뀐 값만 남겨요) */
+function changedFields(
+  before: BoothSnapshot,
+  after: BoothSnapshot,
+): { before: Record<string, unknown>; after: Record<string, unknown> } {
+  const changedBefore: Record<string, unknown> = {};
+  const changedAfter: Record<string, unknown> = {};
+
+  for (const key of Object.keys(before) as (keyof BoothSnapshot)[]) {
+    if (!sameValue(before[key], after[key])) {
+      changedBefore[key] = before[key];
+      changedAfter[key] = after[key];
+    }
+  }
+
+  return { before: changedBefore, after: changedAfter };
+}
+
+/** 메뉴판이 다시 읽어야 하는 변경인지 (운영 시간 · 숨김 · 운영 상태) */
+const BOARD_STATUS_FIELDS = ['hidden', 'manualStatus', 'openTime', 'closeTime'] as const;
+
 /**
  * 부스 수정 (PATCH /admin/booths/{id})
  *
- * - 보낸 칸만 바꿔요. 읽었을 때의 `editedAt` 을 함께 보내면 낙관적 잠금이 걸려요.
+ * - 보낸 칸만 바꿔요. `updatedAt` 은 필수이고, 읽었을 때 받은 값을 그대로 보내야 해요.
  *   그사이 다른 사람이 저장했으면 409 CONFLICT(updatedAt · updatedBy) 예요.
- * - 반을 옮기면 그 반에 다른 부스가 없어야 해요. (409 CONFLICT)
+ * - 반 · 종류 · 추천 순서는 **보낸 값과 기존 값을 합친 결과**로 검사해요. (ERD 규칙 26)
+ *   `normal` 이면 반이 꼭 있고, `special` 이면 반이 없고, 추천 순서는 `special` 에만 붙어요.
+ * - 위치는 살아 있는 행을 갱신해요. (ERD 규칙 30 — 부스당 살아 있는 위치 1개)
+ * - 커밋이 끝난 뒤 운영 시간 · 숨김 · 운영 상태가 바뀌었으면 메뉴판(`board:{부스 id}`)에
+ *   `booth.status` 를 보내 다시 읽게 해요. (SRV-17)
  */
 export async function updateBooth(
   boothId: number,
@@ -380,7 +439,20 @@ export async function updateBooth(
   actor: AdminActor,
   requestOrigin: RequestOrigin,
 ): Promise<AdminBoothDetail> {
-  await withTransaction(async (connection) => {
+  const statusChanged = await withTransaction(async (connection) => {
+    // 잠그는 순서는 설정 행 → 반 → 부스 로 고정해요. (ERD 규칙 2 · 26)
+    await lockSingleton(connection);
+
+    // 반을 보냈으면 먼저 잠가요. (같은 반의 부스 만들기 · 옮기기와 줄을 세워요)
+    if (body.classId !== undefined && body.classId !== null) {
+      if (!(await adminBoothRepository.lockClass(connection, body.classId))) {
+        throw new BadRequestError({
+          fields: { classId: '없는 반이에요.' },
+          message: '부스 정보를 확인해 주세요.',
+        });
+      }
+    }
+
     if (!(await adminBoothRepository.lockBoothRow(connection, boothId))) {
       throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
     }
@@ -390,8 +462,8 @@ export async function updateBooth(
       throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
     }
 
-    // 낙관적 잠금 — 다른 사람이 먼저 저장했으면 409 CONFLICT (API 문서 「추가 필드가 붙는 409」)
-    if (body.editedAt !== undefined && Date.parse(body.editedAt) !== before.edited_at.getTime()) {
+    // 낙관적 잠금 — 필수 `updatedAt` 이 지금 값과 달라요. (API 문서 「추가 필드가 붙는 409」)
+    if (Date.parse(body.updatedAt) !== before.edited_at.getTime()) {
       throw new ConflictError({
         message: '다른 사람이 먼저 저장했어요. 새로고침한 뒤 다시 시도해 주세요.',
         extra: {
@@ -412,43 +484,41 @@ export async function updateBooth(
 
     const fields = adminBoothRepository.toBoothUpdateFields(body);
 
+    // 반 · 종류 · 추천 순서는 보낸 값과 기존 값을 **합친 결과 전체**로 검사해요. (ERD 규칙 26)
+    const type = fields.type ?? before.type;
+    const classId = fields.classId === undefined ? before.class_id : fields.classId;
+    const featuredOrder =
+      fields.featuredOrder === undefined ? before.featured_order : fields.featuredOrder;
+
+    if (type === 'normal' && classId === null) {
+      throw new BadRequestError({
+        fields: { classId: '반 부스는 classId 가 필요해요.' },
+        message: '부스 정보를 확인해 주세요.',
+      });
+    }
+
+    if (type === 'special' && classId !== null) {
+      throw new BadRequestError({
+        fields: { classId: '특별 부스는 classId 를 보내지 않아요.' },
+        message: '부스 정보를 확인해 주세요.',
+      });
+    }
+
+    if (type === 'normal' && featuredOrder !== null) {
+      throw new BadRequestError({
+        fields: { featuredOrder: '추천 순서는 특별 부스에만 정할 수 있어요.' },
+        message: '부스 정보를 확인해 주세요.',
+      });
+    }
+
     // 반을 옮기는 경우 — 그 반에 다른 부스가 있으면 409 CONFLICT
-    if (fields.classId !== undefined && fields.classId !== before.class_id) {
-      const type = fields.type ?? before.type;
-
-      if (type === 'normal' && fields.classId === null) {
-        throw new BadRequestError({
-          fields: { classId: '반 부스는 classId 가 필요해요.' },
-          message: '부스 정보를 확인해 주세요.',
+    if (classId !== before.class_id && classId !== null) {
+      const existing = await adminBoothRepository.findBoothIdByClass(classId, boothId, connection);
+      if (existing !== null) {
+        throw new ConflictError({
+          message: '그 반은 이미 다른 부스를 만들었어요.',
+          extra: { boothId: existing },
         });
-      }
-
-      if (type === 'special' && fields.classId !== null) {
-        throw new BadRequestError({
-          fields: { classId: '특별 부스는 classId 를 보내지 않아요.' },
-          message: '부스 정보를 확인해 주세요.',
-        });
-      }
-
-      if (fields.classId !== null) {
-        if (!(await adminBoothRepository.lockClass(connection, fields.classId))) {
-          throw new BadRequestError({
-            fields: { classId: '없는 반이에요.' },
-            message: '부스 정보를 확인해 주세요.',
-          });
-        }
-
-        const existing = await adminBoothRepository.findBoothIdByClass(
-          fields.classId,
-          boothId,
-          connection,
-        );
-        if (existing !== null) {
-          throw new ConflictError({
-            message: '그 반은 이미 다른 부스를 만들었어요.',
-            extra: { boothId: existing },
-          });
-        }
       }
     }
 
@@ -458,47 +528,123 @@ export async function updateBooth(
       await requireLocation(connection, body.location);
     }
 
+    // 위치의 지금 값을 관리 기록에 쓰려고 수정 전에 읽어 둬요.
+    const locationBefore = await adminBoothRepository.findLiveLocation(connection, boothId);
+
     await adminBoothRepository.updateBooth(connection, boothId, fields, actor.adminId);
 
     if (body.location === null) {
-      // 위치를 지워요. (지도에서 감춰요 — SRV-24 는 지우지 않은 최근 위치만 봐요)
+      // 위치를 지워요. (살아 있는 위치가 하나도 남지 않도록 전부 지워요)
       await adminBoothRepository.clearBoothLocations(connection, boothId);
     } else if (body.location !== undefined) {
-      await adminBoothRepository.insertBoothLocation(connection, boothId, body.location);
+      // ERD 규칙 30 — 기존 행이 있으면 갱신하고, 없을 때만 새로 넣어요.
+      await adminBoothRepository.upsertBoothLocation(connection, boothId, body.location);
     }
 
-    await insertAuditLog(connection, {
-      ...auditOf(actor),
-      action: 'booth.update',
-      target: { type: 'booths', id: boothId },
-      boothId,
-      before: {
+    const locationAfter =
+      body.location === null
+        ? null
+        : body.location === undefined
+          ? locationBefore
+          : {
+              floorId: body.location.floorId,
+              zoneId: body.location.zoneId ?? null,
+              x: body.location.x,
+              y: body.location.y,
+            };
+
+    const changes = changedFields(
+      {
         name: before.name,
         category: before.category,
         type: before.type,
+        classId: before.class_id,
+        openTime: before.open_time,
+        closeTime: before.close_time,
         hidden: before.hidden === 1,
-        manual_status: before.manual_status,
-        open_time: before.open_time,
-        close_time: before.close_time,
-        class_id: before.class_id,
-        featured_order: before.featured_order,
+        manualStatus: before.manual_status,
+        featuredOrder: before.featured_order,
+        description: before.description,
+        location:
+          locationBefore === null
+            ? null
+            : {
+                floorId: locationBefore.floorId,
+                zoneId: locationBefore.zoneId,
+                x: locationBefore.x,
+                y: locationBefore.y,
+              },
       },
-      after: {
+      {
         name: fields.name ?? before.name,
         category: fields.category ?? before.category,
         type: fields.type ?? before.type,
+        classId: fields.classId === undefined ? before.class_id : fields.classId,
+        openTime: fields.openTime ?? before.open_time,
+        closeTime: fields.closeTime ?? before.close_time,
         hidden: fields.hidden ?? before.hidden === 1,
-        manual_status: fields.manualStatus ?? before.manual_status,
-        open_time: fields.openTime ?? before.open_time,
-        close_time: fields.closeTime ?? before.close_time,
-        class_id: fields.classId === undefined ? before.class_id : fields.classId,
-        featured_order:
+        manualStatus: fields.manualStatus ?? before.manual_status,
+        featuredOrder:
           fields.featuredOrder === undefined ? before.featured_order : fields.featuredOrder,
+        description: fields.description ?? before.description,
+        location: locationAfter,
       },
-    });
+    );
+
+    // 바뀐 값이 없으면 기록할 것도 없어요. (저장 관리자 · 시각만 갱신)
+    if (Object.keys(changes.after).length > 0) {
+      await insertAuditLog(connection, {
+        ...auditOf(actor),
+        action: 'booth.update',
+        target: { type: 'booths', id: boothId },
+        boothId,
+        before: changes.before,
+        after: changes.after,
+      });
+    }
+
+    // 운영 시간 · 숨김 · 운영 상태가 바뀌었으면 메뉴판이 다시 읽어야 해요. (커밋 뒤에 보내요)
+    return BOARD_STATUS_FIELDS.some((field) => field in changes.after);
   });
 
+  if (statusChanged) {
+    await publishBoothStatus(boothId);
+  }
+
   return readDetail(boothId, requestOrigin);
+}
+
+/**
+ * 메뉴판 스트림(`board:{부스 id}`)에 `booth.status` 를 보내요.
+ * 부스 운영(SRV-30)의 주문 정지 알림과 같은 모양이에요. 커밋이 끝난 뒤에만 불러요.
+ */
+async function publishBoothStatus(boothId: number): Promise<void> {
+  const row = await adminBoothRepository.findAdminBooth(boothId);
+  if (!row) {
+    return;
+  }
+
+  const pausedAt = row.paused_at === null ? null : row.paused_at.toISOString();
+  const status = computeBoothStatus(
+    {
+      id: row.id,
+      name: row.name,
+      manualStatus: row.manual_status,
+      orderingPaused: row.ordering_paused === 1,
+      pausedAt,
+      openTime: row.open_time_seconds,
+      closeTime: row.close_time_seconds,
+    },
+    new Date(),
+  );
+
+  sseHub.publish(boardStreamChannel(boothId), 'booth.status', {
+    boothId,
+    status,
+    orderingPaused: row.ordering_paused === 1,
+    pausedAt,
+    closeTime: row.close_time,
+  });
 }
 
 /**
@@ -537,7 +683,14 @@ export async function updateBoothImage(
  * 캐셔 목록 교체 (PUT /admin/booths/{id}/cashiers)
  *
  * 보낸 목록에 없는 캐셔는 해제하고, 새로 들어온 회원만 지정해요.
- * 없는 회원 id 가 섞여 있으면 400 VALIDATION_FAILED(fields.userIds) 예요.
+ *
+ * - 잠그는 순서: 지정할 사용자(`id` 순) → 부스. (ERD 규칙 2 · 33)
+ *   잠금을 기다리는 사이 탈퇴한 회원은 400 VALIDATION_FAILED(fields.userIds) 로 돌려보내요.
+ *   (FK 는 `deleted_at` 을 보지 않아서 살아 있는 캐셔 행이 남을 수 있어요)
+ * - 그 부스의 반장은 반장 플래그에서 계산해서 `booth_cashiers` 에 넣지 않아요. (ERD 캐셔 규칙)
+ *   목록에 섞여 와도 캐셔에서는 빼요. 응답에는 반장이 늘 들어가요.
+ * - 캐셔는 부스 하나에 10명까지예요. (ERD 캐셔 10명 제한)
+ * - 관리 기록은 여러 행을 한 번에 바꾸는 일이라 부스 대상·일괄 작업으로 남겨요.
  */
 export async function replaceCashiers(
   boothId: number,
@@ -545,17 +698,9 @@ export async function replaceCashiers(
   actor: AdminActor,
 ): Promise<AdminBoothCashiers> {
   const classId = await withTransaction(async (connection) => {
-    if (!(await adminBoothRepository.lockBoothRow(connection, boothId))) {
-      throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
-    }
-
-    const booth = await adminBoothRepository.findAdminBooth(boothId, connection);
-    if (!booth) {
-      throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
-    }
-
-    const existingUsers = await adminBoothRepository.findExistingUserIds(connection, userIds);
-    const missing = userIds.filter((userId) => !existingUsers.includes(userId));
+    // 사용자 → 부스 순서로 잠가요. (결제 · 반 인원과 같은 순서 — ERD 규칙 2 · 33)
+    const lockedUsers = await adminBoothRepository.lockUsers(connection, userIds);
+    const missing = [...new Set(userIds)].filter((userId) => !lockedUsers.includes(userId));
     if (missing.length > 0) {
       throw new BadRequestError({
         fields: {
@@ -565,9 +710,32 @@ export async function replaceCashiers(
       });
     }
 
+    if (!(await adminBoothRepository.lockBoothRow(connection, boothId))) {
+      throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
+    }
+
+    const booth = await adminBoothRepository.findAdminBooth(boothId, connection);
+    if (!booth) {
+      throw new NotFoundError({ message: '부스를 찾을 수 없어요.' });
+    }
+
+    // 반장은 반장 플래그로 계산해요. booth_cashiers 에는 캐셔만 넣어요.
+    const leaderUserIds = await adminBoothRepository.findClassLeaderUserIds(
+      connection,
+      booth.class_id,
+    );
+    const cashiers = [...new Set(userIds)].filter((userId) => !leaderUserIds.includes(userId));
+
+    if (cashiers.length > BOOTH_CASHIERS_MAX) {
+      throw new BadRequestError({
+        fields: { userIds: `캐셔는 ${BOOTH_CASHIERS_MAX}명까지 지정할 수 있어요.` },
+        message: '캐셔로 지정할 회원을 확인해 주세요.',
+      });
+    }
+
     const current = await adminBoothRepository.findCashierUserIds(connection, boothId);
-    const release = current.filter((userId) => !userIds.includes(userId));
-    const assign = userIds.filter((userId) => !current.includes(userId));
+    const release = current.filter((userId) => !cashiers.includes(userId));
+    const assign = cashiers.filter((userId) => !current.includes(userId));
 
     await adminBoothRepository.releaseCashiers(connection, boothId, release);
     await adminBoothRepository.assignCashiers(connection, boothId, assign, actor.adminId);
@@ -575,10 +743,11 @@ export async function replaceCashiers(
     await insertAuditLog(connection, {
       ...auditOf(actor),
       action: 'booth.cashier_update',
-      target: { type: 'booth_cashiers', id: boothId },
+      // 여러 캐셔 행을 한 번에 바꾸는 일이라 부스 대상을 남겨요. (특정 캐셔 행 id 가 아니에요)
+      target: { type: 'booths', id: boothId },
       boothId,
-      before: { userIds: current },
-      after: { userIds: [...userIds] },
+      before: { cashierUserIds: current },
+      after: { cashierUserIds: cashiers },
     });
 
     return booth.class_id;
@@ -610,9 +779,9 @@ export async function reissueQr(
     const previous = await adminBoothRepository.findActiveQr(boothId, connection);
     const next = await issueQrCode(connection, boothId, actor.adminId);
 
-    if (settings.blockOldQr) {
-      await adminBoothRepository.deactivateOtherQrCodes(connection, boothId, next.id);
-    }
+    // 설정과 상관없이 새 QR 만 활성으로 남겨요. (ERD 규칙 28 — 부스당 활성 QR 1개)
+    // 이전 QR 로 결제할 수 있는지는 결제할 때 설정 `block_old_qr` 로 판단해요. (SRV-28)
+    await adminBoothRepository.deactivateOtherQrCodes(connection, boothId, next.id);
 
     await insertAuditLog(connection, {
       ...auditOf(actor),
@@ -652,9 +821,10 @@ export async function reissueQr(
 }
 
 /**
- * 인쇄용 QR PDF (GET /admin/booths/{id}/qr.pdf) — A4 한 장
+ * 인쇄용 QR PDF (GET /admin/booths/{id}/qr.pdf) — A5 한 장
  *
- * 지금 쓰는 QR 이 없으면 404 NOT_FOUND 예요. (QR 은 부스를 만들 때 · 다시 발급할 때 생겨요)
+ * 부스 이름 · 결제 안내 · 지금 쓰는 QR 을 담아요. (첨부 openapi.yaml 의 PDF 규격)
+ * QR 이 없으면 404 NOT_FOUND 예요. (QR 은 부스를 만들 때 · 다시 발급할 때 생겨요)
  */
 export async function getQrPdf(
   boothId: number,
@@ -673,6 +843,7 @@ export async function getQrPdf(
   }
 
   const pdf = await buildBoothQrPdf({
+    boothName: row.name,
     boothCode: row.booth_code,
     code: qr.code,
     qrValue: boothQrValue(qrOrigin(requestOrigin), qr.code, 'print'),

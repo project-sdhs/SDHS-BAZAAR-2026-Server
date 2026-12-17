@@ -169,7 +169,7 @@ export async function reissueQr(
     .json(await adminBoothService.reissueQr(res.locals.boothId, actor, requestOriginOf(req)));
 }
 
-/** GET /admin/booths/{id}/qr.pdf — A4 한 장 인쇄용 PDF */
+/** GET /admin/booths/{id}/qr.pdf — A5 한 장 인쇄용 PDF (내려받기) */
 export async function downloadQrPdf(
   req: Request,
   res: Response<Buffer, AdminScopeLocals & BoothLocals>,
@@ -180,7 +180,8 @@ export async function downloadQrPdf(
   );
 
   res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+  // 첨부 규격은 다운로드예요. (브라우저 미리보기가 아니라 파일로 저장)
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Length', String(pdf.byteLength));
   res.status(200).send(pdf);

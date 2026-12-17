@@ -155,20 +155,47 @@ it('requires at least one field to update', async () => {
   const response = await request(app)
     .patch('/admin/booths/23')
     .set('Cookie', cookie)
-    .send({})
+    .send({ updatedAt: new Date().toISOString() })
     .expect(400);
 
   expect(response.body).toMatchObject({ code: 'VALIDATION_FAILED' });
 });
 
-it('rejects a malformed editedAt', async () => {
+it('requires the updatedAt token to update', async () => {
   const response = await request(app)
     .patch('/admin/booths/23')
     .set('Cookie', cookie)
-    .send({ name: '부스', editedAt: '어제' })
+    .send({ name: '부스' })
     .expect(400);
 
-  expect(fieldsOf(response.body).editedAt).toEqual(expect.any(String));
+  expect(fieldsOf(response.body).updatedAt).toEqual(expect.any(String));
+});
+
+it('rejects a malformed updatedAt', async () => {
+  const response = await request(app)
+    .patch('/admin/booths/23')
+    .set('Cookie', cookie)
+    .send({ name: '부스', updatedAt: '어제' })
+    .expect(400);
+
+  expect(fieldsOf(response.body).updatedAt).toEqual(expect.any(String));
+});
+
+it('rejects the old editedAt token', async () => {
+  const response = await request(app)
+    .patch('/admin/booths/23')
+    .set('Cookie', cookie)
+    .send({ name: '부스', editedAt: new Date().toISOString() })
+    .expect(400);
+
+  expect(response.body).toMatchObject({ code: 'VALIDATION_FAILED' });
+});
+
+it('validates the grade filter', async () => {
+  const response = await request(app).get('/admin/booths?grade=0').set('Cookie', cookie);
+
+  expect(response.status).toBe(400);
+  expect(fieldsOf(response.body).grade).toEqual(expect.any(String));
 });
 
 it('rejects duplicated cashiers', async () => {
@@ -176,6 +203,16 @@ it('rejects duplicated cashiers', async () => {
     .put('/admin/booths/23/cashiers')
     .set('Cookie', cookie)
     .send({ userIds: [1042, 1042] })
+    .expect(400);
+
+  expect(fieldsOf(response.body).userIds).toEqual(expect.any(String));
+});
+
+it('rejects more than 10 cashiers', async () => {
+  const response = await request(app)
+    .put('/admin/booths/23/cashiers')
+    .set('Cookie', cookie)
+    .send({ userIds: Array.from({ length: 11 }, (_, index) => 1042 + index) })
     .expect(400);
 
   expect(fieldsOf(response.body).userIds).toEqual(expect.any(String));
@@ -212,6 +249,7 @@ it('serves the print QR as a PDF', async () => {
       hidden: 0,
       featured_order: null,
       paused_at: null,
+      staff_count: 1,
       edited_at: new Date('2026-12-17T01:00:00.000Z'),
       edited_by_admin_id: null,
       edited_by_name: null,
@@ -232,7 +270,7 @@ it('serves the print QR as a PDF', async () => {
     .expect(200);
 
   expect(response.headers['content-type']).toBe('application/pdf');
-  expect(response.headers['content-disposition']).toBe('inline; filename="booth-23-qr.pdf"');
+  expect(response.headers['content-disposition']).toBe('attachment; filename="booth-23-qr.pdf"');
   expect(
     Buffer.from(response.body as Buffer)
       .subarray(0, 5)
@@ -273,6 +311,7 @@ it('returns 404 when the booth has no QR to print', async () => {
       hidden: 1,
       featured_order: null,
       paused_at: null,
+      staff_count: 0,
       edited_at: new Date('2026-12-17T01:00:00.000Z'),
       edited_by_admin_id: null,
       edited_by_name: null,

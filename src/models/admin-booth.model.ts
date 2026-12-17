@@ -20,7 +20,7 @@ import type {
  * - POST   /admin/booths/{id}/image       : 대표 사진 올리기
  * - PUT    /admin/booths/{id}/cashiers    : 캐셔 목록 통째로 교체
  * - POST   /admin/booths/{id}/qr          : QR 다시 발급 (이전 QR 막기)
- * - GET    /admin/booths/{id}/qr.pdf      : 인쇄용 QR PDF (A4 한 장)
+ * - GET    /admin/booths/{id}/qr.pdf      : 인쇄용 QR PDF (A5 한 장 — 부스 이름 · 결제 안내 · QR)
  *
  * 응답 필드 이름은 API 문서(`디지텍 바자회 API` → 「부스 관리 (웹)」) 그대로예요.
  * 문서에 있는 응답 표가 「…」 로 줄어 있는 곳(목록 항목의 뒷부분 · 상세의 staff · activeQr)은
@@ -39,6 +39,9 @@ export const BOOTH_CATEGORY_MAX_LENGTH = 10;
 export const BOOTH_DESCRIPTION_MAX_LENGTH = 2000;
 /** 목록 한 페이지의 최대 개수 (회원 목록 SRV-36 과 같은 100) */
 export const BOOTHS_MAX_SIZE = 100;
+
+/** 부스 하나에 지정할 수 있는 캐셔 수 상한 (ERD 캐셔 10명 제한) */
+export const BOOTH_CASHIERS_MAX = 10;
 
 /** 부스 종류 (migrations/014_create_booths.sql 의 CHECK) */
 export const BOOTH_TYPES = ['normal', 'special'] as const;
@@ -140,9 +143,11 @@ export type CreateBoothBody = z.output<typeof createBoothBody>;
  *
  * - 보낸 칸만 바꿔요. 하나도 안 보내면 400 VALIDATION_FAILED 예요.
  * - `hidden` 은 앱에 부스를 공개할지, `manualStatus` 는 운영 상태를 사람이 직접 바꾸는 값이에요.
- * - `editedAt` 은 **읽었을 때의 `editedAt`** 을 그대로 보내는 낙관적 잠금 값이에요.
+ * - `updatedAt` 은 **필수**예요. 읽었을 때 받은 `updatedAt` 을 그대로 보내는 낙관적 잠금 값이에요.
  *   그사이 다른 사람이 저장해서 지금 값과 다르면 409 CONFLICT(updatedAt · updatedBy) 예요.
  *   (API 문서 「추가 필드가 붙는 409」 — 다른 사람이 먼저 저장했을 때)
+ *   DB 에는 `booths.edited_at` 을 쓰지만, 요청 · 응답의 필드 이름은 계약대로 `updatedAt` 이에요.
+ * - `updatedAt` 말고 바꿀 값을 하나 이상 보내야 해요.
  */
 export const updateBoothBody = z
   .strictObject(
@@ -167,14 +172,13 @@ export const updateBoothBody = z
         .positive('featuredOrder 는 1 이상의 정수로 보내 주세요.')
         .nullable()
         .optional(),
-      editedAt: z
-        .string({ error: 'editedAt 은 ISO 8601 문자열로 보내 주세요.' })
-        .datetime({ offset: true, message: 'editedAt 은 ISO 8601 문자열로 보내 주세요.' })
-        .optional(),
+      updatedAt: z
+        .string({ error: 'updatedAt 은 ISO 8601 문자열로 보내 주세요.' })
+        .datetime({ offset: true, message: 'updatedAt 은 ISO 8601 문자열로 보내 주세요.' }),
     },
     { error: '요청 본문은 JSON 객체로 보내 주세요.' },
   )
-  .refine((body) => Object.keys(body).length > 0, {
+  .refine((body) => Object.keys(body).some((key) => key !== 'updatedAt'), {
     message: '바꿀 값을 하나 이상 보내 주세요.',
   });
 
@@ -185,6 +189,9 @@ export type UpdateBoothBody = z.output<typeof updateBoothBody>;
  *
  * 지금 캐셔 목록을 **통째로** 이 목록으로 바꿔요. (없는 사람은 해제, 새 사람은 지정)
  * 반장은 목록에 없어도 응답에 늘 들어가요. (그 반의 반장은 부스 운영진이기 때문 — SRV-23)
+ * 반장은 반장 플래그로 계산해서 `booth_cashiers` 에는 넣지 않아요. 목록에 반장이 섞여 오면
+ * 캐셔에서 빼고 저장해요.
+ * 캐셔는 부스 하나에 10명까지예요. (ERD 캐셔 10명 제한 — 배열 상한도 10)
  */
 export const replaceCashiersBody = z.strictObject(
   {
@@ -196,7 +203,7 @@ export const replaceCashiersBody = z.strictObject(
           .positive('userIds 는 회원 id 의 배열이에요.'),
         { error: 'userIds 는 회원 id 의 배열이에요.' },
       )
-      .max(50, '캐셔는 50명까지 지정할 수 있어요.')
+      .max(BOOTH_CASHIERS_MAX, `캐셔는 ${BOOTH_CASHIERS_MAX}명까지 지정할 수 있어요.`)
       .refine((ids) => new Set(ids).size === ids.length, {
         message: '같은 회원을 두 번 넣을 수 없어요.',
       }),
@@ -210,8 +217,10 @@ export type ReplaceCashiersBody = z.output<typeof replaceCashiersBody>;
  * GET /admin/booths 쿼리.
  *
  * 문서에는 목록의 응답만 있어서, 회원 목록(SRV-36)과 같은 `page` · `size` 를 쓰고
- * 화면에 필요한 거르기(`hidden` · `classId` · `q`)를 더했어요.
- * `q` 는 부스 이름 · 부스 코드를 함께 봐요. (현장에서 부스 코드로 찾는 일이 많아요)
+ * 명세가 정한 거르기(`grade` · 이름 · 반 검색)와 화면에 필요한 거르기(`hidden` · `classId`)를 더했어요.
+ * - `grade`   : 그 학년 반 부스만 (특별 부스는 반이 없어서 빠져요)
+ * - `q`       : 부스 이름 · 부스 코드 · 반 이름(예: `2학년 3반`, `2-3`)을 함께 봐요.
+ *   (현장에서 부스 코드나 반 이름으로 찾는 일이 많아요)
  */
 export const adminBoothListQuery = z.object({
   page: z.coerce
@@ -225,6 +234,12 @@ export const adminBoothListQuery = z.object({
     .min(1, `size 는 1~${BOOTHS_MAX_SIZE} 사이의 정수로 보내 주세요.`)
     .max(BOOTHS_MAX_SIZE, `size 는 1~${BOOTHS_MAX_SIZE} 사이의 정수로 보내 주세요.`)
     .default(20),
+  grade: z.coerce
+    .number({ error: 'grade 는 1 이상의 정수로 보내 주세요.' })
+    .int('grade 는 1 이상의 정수로 보내 주세요.')
+    .min(1, 'grade 는 1 이상의 정수로 보내 주세요.')
+    .max(6, 'grade 는 6 이하의 정수로 보내 주세요.')
+    .optional(),
   classId: z.coerce
     .number({ error: 'classId 는 1 이상의 정수로 보내 주세요.' })
     .int('classId 는 1 이상의 정수로 보내 주세요.')
@@ -237,7 +252,7 @@ export const adminBoothListQuery = z.object({
   q: z
     .string({ error: 'q 는 문자열로 보내 주세요.' })
     .trim()
-    .max(BOOTH_NAME_MAX_LENGTH, `q 는 ${BOOTH_NAME_MAX_LENGTH}자까지 쓸 수 있어요.`)
+    .max(30, 'q 는 30자까지 쓸 수 있어요.')
     .optional(),
 });
 
@@ -272,11 +287,19 @@ export interface AdminBoothBoard {
   lastSeenAt: string;
 }
 
-/** 목록 한 줄. 부스 요약(SRV-21)에 관리 화면에 필요한 값을 더했어요. */
+/**
+ * 목록 한 줄. 부스 요약(SRV-21)에 관리 화면에 필요한 값을 더했어요.
+ * `boothCode` · `hidden` · `orderingPaused` · `staffCount` · `updatedAt` 은 목록에서도 필수예요.
+ */
 export interface AdminBoothListItem extends BoothSummary {
+  boothCode: string;
   hidden: boolean;
   manualStatus: BoothStatus;
   orderingPaused: boolean;
+  /** 운영진 수 — 그 반의 반장 + 이 부스의 캐셔 (같은 사람은 한 번만) */
+  staffCount: number;
+  /** 마지막으로 저장한 시각 (ISO 8601). 수정할 때 이 값을 `updatedAt` 으로 되돌려 보내요. */
+  updatedAt: string;
 }
 
 export interface AdminBoothList {
@@ -286,7 +309,7 @@ export interface AdminBoothList {
   items: AdminBoothListItem[];
 }
 
-/** 마지막으로 저장한 관리자 (409 CONFLICT 의 updatedBy · 상세의 editedBy) */
+/** 마지막으로 저장한 관리자 (409 CONFLICT · 상세의 updatedBy) */
 export interface AdminBoothEditor {
   adminId: number;
   name: string;
@@ -296,15 +319,13 @@ export interface AdminBoothEditor {
 export interface AdminBoothDetail extends AdminBoothListItem {
   description: string;
   staff: AdminBoothStaff[];
-  boothCode: string;
   board: AdminBoothBoard | null;
   featuredOrder: number | null;
   pausedAt: string | null;
   menus: BoothMenu[];
   activeQr: AdminBoothActiveQr | null;
-  /** 마지막으로 저장한 시각 (ISO 8601). PATCH 의 `editedAt` 으로 되돌려 보내요. */
-  editedAt: string;
-  editedBy: AdminBoothEditor | null;
+  /** 마지막으로 저장한 관리자 (없으면 null) */
+  updatedBy: AdminBoothEditor | null;
 }
 
 /** PUT /admin/booths/{id}/cashiers 응답 */

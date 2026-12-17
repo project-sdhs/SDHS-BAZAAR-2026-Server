@@ -40,7 +40,26 @@ const ADMIN_BOOTH_SELECT = `
     b2.edited_at,
     b2.edited_by_admin_id,
     ea.name AS edited_by_name,
-    ea.email AS edited_by_email
+    ea.email AS edited_by_email,
+    (
+      SELECT COUNT(*)
+      FROM (
+        SELECT u.id
+        FROM school_members sm
+        JOIN users u ON u.school_member_id = sm.id AND u.deleted_at IS NULL
+        JOIN classes c2 ON c2.id = sm.class_id AND c2.deleted_at IS NULL
+        WHERE sm.class_id = b2.class_id
+          AND sm.is_class_leader = TRUE
+          AND sm.deleted_at IS NULL
+          AND COALESCE(u.name, sm.name) IS NOT NULL
+        UNION
+        SELECT u.id
+        FROM booth_cashiers bc2
+        JOIN users u ON u.id = bc2.user_id AND u.deleted_at IS NULL
+        WHERE bc2.booth_id = b2.id
+          AND bc2.deleted_at IS NULL
+      ) staff_users
+    ) AS staff_count
   FROM (${SELECT_BOOTH}) base
   JOIN booths b2 ON b2.id = base.id
   LEFT JOIN admin_accounts ea ON ea.id = b2.edited_by_admin_id
@@ -55,6 +74,8 @@ export interface AdminBoothRow extends BoothDetailRow {
   edited_by_admin_id: number | null;
   edited_by_name: string | null;
   edited_by_email: string | null;
+  /** 운영진 수 (반장 + 캐셔, 같은 사람은 한 번) */
+  staff_count: number | string;
 }
 
 interface CountRow extends RowDataPacket {
@@ -112,6 +133,8 @@ interface SettingRow extends RowDataPacket {
 export interface AdminBoothListFilter {
   page: number;
   size: number;
+  /** 그 학년 반 부스만 (특별 부스는 반이 없어서 빠져요) */
+  grade?: number | undefined;
   classId?: number | undefined;
   hidden?: boolean | undefined;
   q?: string | undefined;
@@ -119,12 +142,19 @@ export interface AdminBoothListFilter {
   boothIds: readonly number[] | null;
 }
 
+/** 반 이름 표기 (예: `2학년 3반` · `2-3`) — 검색어가 이 모양인지 볼 때 써요. */
+const CLASS_NAME_SQL = "CONCAT(b2c.grade, '학년 ', b2c.class_no, '반')";
+
 function listConditions(filter: AdminBoothListFilter): {
   where: string;
+  classJoin: boolean;
   params: (string | number)[];
 } {
   const conditions = ['b2.deleted_at IS NULL'];
   const params: (string | number)[] = [];
+
+  // 학년 · 반 검색은 반이 있어야 해서 classes 를 붙여요. (특별 부스는 반이 없어요)
+  const needsClass = filter.grade !== undefined || filter.q !== undefined;
 
   if (filter.boothIds !== null) {
     if (filter.boothIds.length === 0) {
@@ -134,6 +164,11 @@ function listConditions(filter: AdminBoothListFilter): {
       conditions.push(`b2.id IN (${filter.boothIds.map(() => '?').join(', ')})`);
       params.push(...filter.boothIds);
     }
+  }
+
+  if (filter.grade !== undefined) {
+    conditions.push('b2c.grade = ?');
+    params.push(filter.grade);
   }
 
   if (filter.classId !== undefined) {
@@ -147,29 +182,38 @@ function listConditions(filter: AdminBoothListFilter): {
   }
 
   if (filter.q !== undefined && filter.q !== '') {
-    conditions.push('(b2.name LIKE ? OR b2.booth_code LIKE ?)');
-    params.push(`%${filter.q}%`, `%${filter.q}%`);
+    const like = `%${filter.q}%`;
+    // 부스 이름 · 부스 코드 · 반 이름(`2학년 3반`) · 반 번호(`2-3`)
+    conditions.push(
+      `(b2.name LIKE ? OR b2.booth_code LIKE ? OR ${CLASS_NAME_SQL} LIKE ?
+        OR CONCAT(b2c.grade, '-', b2c.class_no) LIKE ?)`,
+    );
+    params.push(like, like, like, like);
   }
 
-  return { where: conditions.join(' AND '), params };
+  return { where: conditions.join(' AND '), classJoin: needsClass, params };
 }
+
+/** 목록 · 개수가 함께 쓰는 반 조회. 검색 · 학년 거를 때만 붙어요. */
+const LIST_CLASS_JOIN = ' LEFT JOIN classes b2c ON b2c.id = b2.class_id AND b2c.deleted_at IS NULL';
 
 /** 부스 목록 (페이지). `total` 은 거르기 조건에 맞는 전체 개수예요. */
 export async function findAdminBooths(
   filter: AdminBoothListFilter,
 ): Promise<{ total: number; rows: AdminBoothRow[] }> {
-  const { where, params } = listConditions(filter);
+  const { where, classJoin, params } = listConditions(filter);
+  const classJoinSql = classJoin ? LIST_CLASS_JOIN : '';
 
   const [counts] = await getPool().execute<CountRow[]>(
     `SELECT COUNT(*) AS total
      FROM (${SELECT_BOOTH}) base
-     JOIN booths b2 ON b2.id = base.id
+     JOIN booths b2 ON b2.id = base.id${classJoinSql}
      WHERE ${where}`,
     params,
   );
 
   const [rows] = await getPool().execute<AdminBoothRow[]>(
-    `${ADMIN_BOOTH_SELECT}
+    `${ADMIN_BOOTH_SELECT}${classJoinSql}
      WHERE ${where}
      ORDER BY (b2.featured_order IS NULL), b2.featured_order, b2.name, b2.id
      LIMIT ? OFFSET ?`,
@@ -569,6 +613,72 @@ export async function updateBooth(
   );
 }
 
+/**
+ * 이 부스의 지금 위치 (지우지 않은 행). 없으면 null 이에요.
+ * 부스당 살아 있는 위치는 하나예요. (ERD 규칙 30 — 기존 행이 있으면 갱신해요)
+ */
+export async function findLiveLocation(
+  connection: PoolConnection,
+  boothId: number,
+): Promise<{ id: number; floorId: number; zoneId: number | null; x: number; y: number } | null> {
+  const [rows] = await connection.execute<
+    (RowDataPacket & {
+      id: number;
+      floor_id: number;
+      zone_id: number | null;
+      x: number | string;
+      y: number | string;
+    })[]
+  >(
+    `SELECT id, floor_id, zone_id, x, y
+     FROM booth_locations
+     WHERE booth_id = ? AND deleted_at IS NULL
+     ORDER BY id DESC
+     LIMIT 1`,
+    [boothId],
+  );
+
+  const row = rows[0];
+
+  return row
+    ? { id: row.id, floorId: row.floor_id, zoneId: row.zone_id, x: Number(row.x), y: Number(row.y) }
+    : null;
+}
+
+/**
+ * 부스 위치를 남겨요. 살아 있는 위치 행이 있으면 **그 행을 갱신**하고, 없을 때만 새로 넣어요.
+ * (ERD 규칙 30 — 부스당 살아 있는 위치 1개)
+ */
+export async function upsertBoothLocation(
+  connection: PoolConnection,
+  boothId: number,
+  location: BoothLocationBody,
+): Promise<void> {
+  const live = await findLiveLocation(connection, boothId);
+
+  if (live === null) {
+    await insertBoothLocation(connection, boothId, location);
+    return;
+  }
+
+  await connection.execute(
+    `UPDATE booth_locations
+     SET floor_id = ?, zone_id = ?, x = ?, y = ?
+     WHERE id = ?`,
+    [location.floorId, location.zoneId ?? null, location.x, location.y, live.id],
+  );
+
+  // 예전에 둘 이상 생긴 부스도 이 기회에 하나만 남겨요. (가장 최근 행만 살려요)
+  await connection.execute(
+    `UPDATE booth_locations
+     SET deleted_at = CURRENT_TIMESTAMP(3)
+     WHERE booth_id = ?
+       AND deleted_at IS NULL
+       AND id <> ?`,
+    [boothId, live.id],
+  );
+}
+
 /** 부스 위치를 새로 남겨요. (가장 최근 위치를 써요 — SRV-23 상세와 같은 규칙) */
 export async function insertBoothLocation(
   connection: PoolConnection,
@@ -612,8 +722,14 @@ export async function findCashierUserIds(
   return rows.map((row) => row.user_id);
 }
 
-/** 이 중 실제로 있는(지우지 않은) 회원 id */
-export async function findExistingUserIds(
+/**
+ * 캐셔로 지정할 회원 행을 `id` 순으로 잠그고, 실제로 살아 있는(지우지 않은) 회원 id 를 돌려줘요.
+ *
+ * 결제 · 캐셔 지정이 같은 순서(사용자 → 부스)로 잠그게 해서, 캐셔 지정과 탈퇴(soft delete)가
+ * 동시에 와도 살아 있는 캐셔 행이 남지 않게 해요. (ERD 규칙 2 · 33)
+ * 잠금을 기다리는 사이 탈퇴한 회원은 여기서 빠져요. (FK 는 deleted_at 을 보지 않아요)
+ */
+export async function lockUsers(
   connection: PoolConnection,
   userIds: readonly number[],
 ): Promise<number[]> {
@@ -621,10 +737,43 @@ export async function findExistingUserIds(
     return [];
   }
 
+  const sorted = [...new Set(userIds)].sort((a, b) => a - b);
+
   const [rows] = await connection.execute<IdRow[]>(
     `SELECT id FROM users
-     WHERE id IN (${userIds.map(() => '?').join(', ')}) AND deleted_at IS NULL`,
-    [...userIds],
+     WHERE id IN (${sorted.map(() => '?').join(', ')}) AND deleted_at IS NULL
+     ORDER BY id
+     FOR UPDATE`,
+    sorted,
+  );
+
+  return rows.map((row) => row.id);
+}
+
+/**
+ * 그 반의 반장 회원 id (앱 계정이 살아 있는 사람만).
+ * 반장은 반장 플래그에서 계산해서 `booth_cashiers` 에 넣지 않아요. (ERD 캐셔 규칙)
+ */
+export async function findClassLeaderUserIds(
+  connection: PoolConnection,
+  classId: number | null,
+): Promise<number[]> {
+  if (classId === null) {
+    return [];
+  }
+
+  const [rows] = await connection.execute<IdRow[]>(
+    `SELECT u.id
+     FROM school_members sm
+     JOIN users u
+       ON u.school_member_id = sm.id AND u.deleted_at IS NULL
+     JOIN classes c
+       ON c.id = sm.class_id AND c.deleted_at IS NULL
+     WHERE sm.class_id = ?
+       AND sm.is_class_leader = TRUE
+       AND sm.deleted_at IS NULL
+       AND COALESCE(u.name, sm.name) IS NOT NULL`,
+    [classId],
   );
 
   return rows.map((row) => row.id);
@@ -723,9 +872,12 @@ export async function qrCodeInHistory(connection: PoolConnection, code: string):
 export function toAdminBoothListItem(row: AdminBoothRow, now: Date = new Date()) {
   return {
     ...toBoothSummary(row, now),
+    boothCode: row.booth_code,
     hidden: row.hidden === 1,
     manualStatus: row.manual_status,
     orderingPaused: row.ordering_paused === 1,
+    staffCount: Number(row.staff_count),
+    updatedAt: row.edited_at.toISOString(),
   };
 }
 
