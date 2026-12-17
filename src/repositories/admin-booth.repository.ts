@@ -505,7 +505,7 @@ export interface NewBoothRow {
 
 /**
  * 부스를 만들어요. 새 부스는 숨김 · 준비 중으로 시작해요. (API 문서 POST 응답)
- * 만든 관리자를 마지막 저장 관리자로 함께 남겨요. (응답의 editedBy — 수정의 낙관적 잠금 기준)
+ * 만든 관리자를 마지막 저장 관리자로 함께 남겨요. (응답의 `updatedBy` — 수정의 낙관적 잠금 기준)
  */
 export async function insertBooth(
   connection: PoolConnection,
