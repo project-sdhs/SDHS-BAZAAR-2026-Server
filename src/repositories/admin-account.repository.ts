@@ -71,6 +71,7 @@ export async function findByEmail(email: string): Promise<AdminAccount | null> {
      FROM admin_accounts
      WHERE email = ?
        AND deleted_at IS NULL
+     ORDER BY disabled_at IS NULL DESC, id DESC
      LIMIT 1`,
     [email.toLowerCase()],
   );

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, expect, it, vi } from 'vitest';
 import request from 'supertest';
-import type { ResultSetHeader } from 'mysql2';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2';
 import { createApp } from '../../src/app.js';
 import { getPool, closePool } from '../../src/db/pool.js';
 
@@ -25,6 +25,11 @@ it('회원 배정, 학번, 반장, 담당 반과 해제를 같은 HTTP 경로에
   );
   const [schoolClass] = await pool.execute<ResultSetHeader>(
     'INSERT INTO classes(grade,class_no) VALUES (2,30000)',
+  );
+  const secondEmail = key + '-other@sdh.hs.kr';
+  const [second] = await pool.execute<ResultSetHeader>(
+    "INSERT INTO users(auth_provider,auth_subject,email,name) VALUES ('google',?,?,'후보')",
+    [key + '-other', secondEmail],
   );
   const app = request(createApp());
   const headers = {
@@ -71,12 +76,93 @@ it('회원 배정, 학번, 반장, 담당 반과 해제를 같은 HTTP 경로에
       .send({ studentNo: '29149' })
       .expect(200);
     expect(student.body).toMatchObject({ studentNo: '29149' });
+    await app
+      .put(base + '/teacher-classes')
+      .set(headers)
+      .send({ classes: [] })
+      .expect(400);
+    const changed = await app
+      .patch(base + '/student-no')
+      .set(headers)
+      .send({ studentNo: '3192' })
+      .expect(200);
+    async function audit(id: string) {
+      const [logs] = await pool.execute<RowDataPacket[]>(
+        'SELECT target_type,target_id,before_value,after_value FROM audit_logs WHERE request_id=?',
+        [id],
+      );
+      return logs[0];
+    }
+    expect(await audit(String(changed.headers['x-request-id']))).toMatchObject({
+      target_type: 'users',
+      target_id: user.insertId,
+      before_value: { studentNo: '29149' },
+      after_value: { studentNo: '3192' },
+    });
     const leader = await app
       .put('/admin/classes/' + classId + '/leader')
       .set(headers)
       .send({ userId: user.insertId })
       .expect(200);
     expect(leader.body).toMatchObject({ leader: { userId: user.insertId } });
+    expect(await audit(String(leader.headers['x-request-id']))).toMatchObject({
+      target_type: 'classes',
+      target_id: classId,
+      before_value: { userId: null },
+      after_value: { userId: user.insertId },
+    });
+    const other = '/admin/members/' + second.insertId;
+    const path = '/admin/classes/' + classId + '/leader';
+    const setLeader = (userId: number | null) => app.put(path).set(headers).send({ userId });
+    async function accounts(userId: number) {
+      return (
+        await pool.execute<(RowDataPacket & { id: number; disabled_at: Date | null })[]>(
+          'SELECT id,disabled_at FROM admin_accounts WHERE user_id=?',
+          [userId],
+        )
+      )[0];
+    }
+    const [original] = await accounts(user.insertId);
+    expect(original.disabled_at).toBeNull();
+    await app
+      .put(other + '/assignment')
+      .set(headers)
+      .send({ accountType: 'student', classId })
+      .expect(200);
+    const [collision] = await pool.execute<ResultSetHeader>(
+      "INSERT INTO admin_accounts(email,role) VALUES (?,'teacher')",
+      [secondEmail],
+    );
+    try {
+      await setLeader(second.insertId).expect(409);
+      expect((await accounts(user.insertId))[0].disabled_at).toBeNull();
+      const [stillLeader] = await pool.execute<RowDataPacket[]>(
+        'SELECT is_class_leader FROM school_members WHERE email=?',
+        [email],
+      );
+      expect(stillLeader[0].is_class_leader).toBe(1);
+      await pool.execute('UPDATE admin_accounts SET email=?,user_id=? WHERE id=?', [
+        key + '-alias@example.test',
+        second.insertId,
+        collision.insertId,
+      ]);
+      await setLeader(second.insertId).expect(409);
+      expect((await accounts(user.insertId))[0].disabled_at).toBeNull();
+    } finally {
+      await pool.execute('DELETE FROM admin_accounts WHERE id=?', [collision.insertId]);
+    }
+    await setLeader(second.insertId).expect(200);
+    expect((await accounts(user.insertId))[0].disabled_at).toBeTruthy();
+    expect((await accounts(second.insertId))[0].disabled_at).toBeNull();
+    await setLeader(null).expect(200);
+    expect((await accounts(second.insertId))[0].disabled_at).toBeTruthy();
+    await setLeader(user.insertId).expect(200);
+    expect(await accounts(user.insertId)).toEqual([{ id: original.id, disabled_at: null }]);
+    await app
+      .put(other + '/assignment')
+      .set(headers)
+      .send({ accountType: 'teacher' })
+      .expect(200);
     await app
       .put(base + '/assignment')
       .set(headers)
@@ -97,10 +183,19 @@ it('회원 배정, 학번, 반장, 담당 반과 해제를 같은 HTTP 경로에
       studentNo: null,
       teacherClasses: [{ id: classId, homeroom: true }],
     });
+    await app
+      .put(other + '/teacher-classes')
+      .set(headers)
+      .send({ classes: [{ classId, homeroom: true }] })
+      .expect(409);
     const removed = await app
       .delete(base + '/assignment')
       .set(headers)
       .expect(200);
+    expect(await audit(String(removed.headers['x-request-id']))).toMatchObject({
+      before_value: { accountType: 'teacher', teacherClasses: [{ classId, homeroom: true }] },
+      after_value: { accountType: 'visitor', teacherClasses: [] },
+    });
     expect(removed.body).toMatchObject({
       accountType: 'visitor',
       assignmentSource: 'none',
@@ -111,8 +206,12 @@ it('회원 배정, 학번, 반장, 담당 반과 해제를 같은 HTTP 경로에
     vi.unstubAllEnvs();
     await pool.execute('DELETE FROM audit_logs WHERE actor_admin_id=?', [admin.insertId]);
     await pool.execute('DELETE FROM class_teachers WHERE class_id=?', [classId]);
-    await pool.execute('DELETE FROM users WHERE id=?', [user.insertId]);
-    await pool.execute('DELETE FROM school_members WHERE email=?', [email]);
+    await pool.execute('DELETE FROM admin_accounts WHERE user_id IN (?,?)', [
+      user.insertId,
+      second.insertId,
+    ]);
+    await pool.execute('DELETE FROM users WHERE id IN (?,?)', [user.insertId, second.insertId]);
+    await pool.execute('DELETE FROM school_members WHERE email IN (?,?)', [email, secondEmail]);
     await pool.execute('DELETE FROM classes WHERE id=?', [classId]);
     await pool.execute('DELETE FROM admin_accounts WHERE id=?', [admin.insertId]);
   }

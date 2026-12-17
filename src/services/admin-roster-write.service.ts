@@ -1,5 +1,7 @@
 import type { ResultSetHeader, RowDataPacket } from 'mysql2';
 import type { PoolConnection } from 'mysql2/promise';
+import { isDeepStrictEqual } from 'node:util';
+import { disableClassLeaderByUserId } from '../repositories/admin-account.repository.js';
 import { withTransaction } from '../db/transaction.js';
 import type { AdminAccount } from '../models/admin-account.model.js';
 import { lockSettingsRow } from '../repositories/admin-settings.repository.js';
@@ -23,10 +25,12 @@ interface MemberRow extends RowDataPacket {
   classId: number | null;
   source: string | null;
   studentNo: string | null;
+  leader: number | null;
+  verifiedAt: Date | null;
 }
 async function lockMember(db: PoolConnection, userId: number) {
   const [rows] = await db.execute<MemberRow[]>(
-    `SELECT u.email,u.name,sm.id AS memberId,sm.member_type AS memberType,sm.class_id AS classId,sm.source,sm.student_no AS studentNo
+    `SELECT u.email,u.name,u.verified_at AS verifiedAt,sm.is_class_leader AS leader,sm.id AS memberId,sm.member_type AS memberType,sm.class_id AS classId,sm.source,sm.student_no AS studentNo
   FROM users u LEFT JOIN school_members sm ON sm.id=u.school_member_id AND sm.deleted_at IS NULL
   WHERE u.id=? AND u.deleted_at IS NULL FOR UPDATE`,
     [userId],
@@ -101,10 +105,34 @@ async function assign(
     [id, adminId, userId],
   );
 }
-export async function changeMember(admin: AdminAccount, userId: number, change: Change) {
+async function rosterState(db: PoolConnection, user: MemberRow) {
+  const [classes] = await db.execute<(RowDataPacket & { classId: number; homeroom: number })[]>(
+    'SELECT class_id AS classId,is_homeroom AS homeroom FROM class_teachers WHERE school_member_id=? AND deleted_at IS NULL ORDER BY class_id FOR UPDATE',
+    [user.memberId],
+  );
+  return {
+    accountType: user.memberType ?? 'visitor',
+    classId: user.classId,
+    studentNo: user.studentNo,
+    assignmentSource: user.source ?? 'none',
+    isClassLeader: Boolean(user.leader),
+    verifiedAt: user.verifiedAt,
+    teacherClasses: classes.map((row) => ({
+      classId: row.classId,
+      homeroom: Boolean(row.homeroom),
+    })),
+  };
+}
+export async function changeMember(
+  admin: AdminAccount,
+  userId: number,
+  requestId: string | undefined,
+  change: Change,
+) {
   await withTransaction(async (db) => {
     await lockSettingsRow(db);
     const user = await lockMember(db, userId);
+    const previous = await rosterState(db, user);
     switch (change.kind) {
       case 'assignment':
         await assign(db, admin.id, userId, user, change.value);
@@ -139,7 +167,7 @@ export async function changeMember(admin: AdminAccount, userId: number, change: 
       }
       case 'teacherClasses': {
         if (user.memberType !== 'teacher' || user.memberId === null)
-          throw new ConflictError({ message: '선생님에게만 담당 반을 지정할 수 있어요.' });
+          throw new BadRequestError({ message: '선생님에게만 담당 반을 지정할 수 있어요.' });
         for (const entry of change.classes) {
           await requireClass(db, entry.classId);
           if (entry.homeroom) {
@@ -159,24 +187,71 @@ export async function changeMember(admin: AdminAccount, userId: number, change: 
         break;
       }
     }
+    const current = await rosterState(db, await lockMember(db, userId));
+    if (previous.isClassLeader && !current.isClassLeader)
+      await disableClassLeaderByUserId(userId, db);
+    const changedKeys = (Object.keys(previous) as (keyof typeof previous)[]).filter(
+      (key) => !isDeepStrictEqual(previous[key], current[key]),
+    );
+    if (!changedKeys.length) return;
     await insertAuditLog(db, {
       actor: { type: 'admin_account', adminId: admin.id, role: admin.role },
       action: 'member.override',
       target: { type: 'users', id: userId },
-      after: change,
+      requestId,
+      before: Object.fromEntries(changedKeys.map((key) => [key, previous[key]])),
+      after: Object.fromEntries(changedKeys.map((key) => [key, current[key]])),
     });
   });
 }
 
-export async function changeLeader(admin: AdminAccount, classId: number, userId: number | null) {
+async function enableLeader(db: PoolConnection, userId: number, user: MemberRow) {
+  if (!user.email) throw new ConflictError({ message: '반장 계정에 사용할 이메일이 없어요.' });
+  const [accounts] = await db.execute<
+    (RowDataPacket & { id: number; userId: number | null; role: string; disabled: Date | null })[]
+  >(
+    'SELECT id,user_id AS userId,role,disabled_at AS disabled FROM admin_accounts WHERE deleted_at IS NULL AND (user_id=? OR email=?) ORDER BY disabled_at IS NULL DESC, id DESC FOR UPDATE',
+    [userId, user.email],
+  );
+  const reusable = accounts.find(
+    (account) => account.userId === userId && account.role === 'class_leader',
+  );
+  if (accounts.some((account) => !account.disabled && account.id !== reusable?.id))
+    throw new ConflictError({ message: '이미 사용 중인 백오피스 이메일 또는 사용자예요.' });
+  if (reusable) {
+    await db.execute('UPDATE admin_accounts SET disabled_at=NULL,email=? WHERE id=?', [
+      user.email,
+      reusable.id,
+    ]);
+  } else {
+    await db.execute(
+      "INSERT INTO admin_accounts(user_id,email,name,role) VALUES (?,?,LEFT(?,20),'class_leader')",
+      [userId, user.email, user.name],
+    );
+  }
+}
+
+export async function changeLeader(
+  admin: AdminAccount,
+  classId: number,
+  userId: number | null,
+  requestId: string | undefined,
+) {
   await withTransaction(async (db) => {
     await lockSettingsRow(db);
     await requireClass(db, classId);
+    const [previous] = await db.execute<(RowDataPacket & { userId: number })[]>(
+      'SELECT u.id AS userId FROM school_members sm JOIN users u ON u.school_member_id=sm.id AND u.deleted_at IS NULL WHERE sm.class_id=? AND sm.is_class_leader=TRUE AND sm.deleted_at IS NULL ORDER BY sm.id FOR UPDATE',
+      [classId],
+    );
+    for (const row of previous)
+      if (row.userId !== userId) await disableClassLeaderByUserId(row.userId, db);
     let memberId: number | null = null;
     if (userId !== null) {
       const user = await lockMember(db, userId);
       if (user.memberType !== 'student' || user.classId !== classId)
         throw new BadRequestError({ fields: { userId: '해당 반의 학생을 지정해 주세요.' } });
+      await enableLeader(db, userId, user);
       memberId = user.memberId;
     }
     await db.execute(
@@ -188,7 +263,10 @@ export async function changeLeader(admin: AdminAccount, classId: number, userId:
     await insertAuditLog(db, {
       actor: { type: 'admin_account', adminId: admin.id, role: admin.role },
       action: 'member.class_leader_update',
-      after: { classId, userId },
+      target: { type: 'classes', id: classId },
+      requestId,
+      before: { userId: previous[0]?.userId ?? null },
+      after: { userId },
     });
   });
 }

@@ -38,6 +38,7 @@ export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
 /** 작업 대상 표 이름 (023 마이그레이션의 CHECK 와 같아야 해요) */
 export const AUDIT_TARGET_TYPES = [
+  'classes',
   'users',
   'school_members',
   'google_groups',

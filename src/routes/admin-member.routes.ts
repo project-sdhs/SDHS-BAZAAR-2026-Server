@@ -115,20 +115,35 @@ const studentNoBody = z.strictObject({
 adminMemberRouter.put('/admin/classes/:id/leader', ...rosterStaff, async (req, res) => {
   const id = idParam(req.params, 'id');
   const { userId } = leaderBody.parse(req.body);
-  await changeLeader(res.locals.admin.account, id, userId);
+  await changeLeader(
+    res.locals.admin.account,
+    id,
+    userId,
+    typeof req.id === 'string' ? req.id : undefined,
+  );
   res.json(await getClassItem(id));
 });
 adminMemberRouter.put('/admin/members/:userId/assignment', ...rosterAdmin, async (req, res) => {
   const id = idParam(req.params, 'userId');
-  await changeMember(res.locals.admin.account, id, {
-    kind: 'assignment',
-    value: assignmentBody.parse(req.body),
-  });
+  await changeMember(
+    res.locals.admin.account,
+    id,
+    typeof req.id === 'string' ? req.id : undefined,
+    {
+      kind: 'assignment',
+      value: assignmentBody.parse(req.body),
+    },
+  );
   res.json(await getMemberItem(id));
 });
 adminMemberRouter.delete('/admin/members/:userId/assignment', ...rosterAdmin, async (req, res) => {
   const id = idParam(req.params, 'userId');
-  await changeMember(res.locals.admin.account, id, { kind: 'remove' });
+  await changeMember(
+    res.locals.admin.account,
+    id,
+    typeof req.id === 'string' ? req.id : undefined,
+    { kind: 'remove' },
+  );
   res.json(await getMemberItem(id));
 });
 adminMemberRouter.put(
@@ -137,13 +152,23 @@ adminMemberRouter.put(
   async (req, res) => {
     const id = idParam(req.params, 'userId');
     const { classes } = teacherClassesBody.parse(req.body);
-    await changeMember(res.locals.admin.account, id, { kind: 'teacherClasses', classes });
+    await changeMember(
+      res.locals.admin.account,
+      id,
+      typeof req.id === 'string' ? req.id : undefined,
+      { kind: 'teacherClasses', classes },
+    );
     res.json(await getMemberItem(id));
   },
 );
 adminMemberRouter.patch('/admin/members/:userId/student-no', ...rosterStaff, async (req, res) => {
   const id = idParam(req.params, 'userId');
   const { studentNo } = studentNoBody.parse(req.body);
-  await changeMember(res.locals.admin.account, id, { kind: 'studentNo', studentNo });
+  await changeMember(
+    res.locals.admin.account,
+    id,
+    typeof req.id === 'string' ? req.id : undefined,
+    { kind: 'studentNo', studentNo },
+  );
   res.json(await getMemberItem(id));
 });
