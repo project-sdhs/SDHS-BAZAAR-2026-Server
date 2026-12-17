@@ -37,12 +37,12 @@ const payments = vi.hoisted(() => ({
   findPaymentsByIds: vi.fn(),
   findPaymentsForExport: vi.fn(),
   findRanking: vi.fn(),
+  findBazaarEventPeriod: vi.fn(),
   findRefundTarget: vi.fn(),
   lockPaymentForRefund: vi.fn(),
   findRefundWindowHours: vi.fn(),
   markPaymentRefunded: vi.fn(),
   insertPaymentRefund: vi.fn(),
-  findRefundCreatedAt: vi.fn(),
 }));
 vi.mock('../src/repositories/admin-payment.repository.js', () => payments);
 
@@ -115,6 +115,7 @@ function paymentRecord(overrides: Record<string, unknown> = {}) {
     status: 'completed',
     source: 'board',
     refundedAt: null,
+    refundedBy: null,
     booth: { id: 23, name: '2-3 타코야끼' },
     userId: 1042,
     buyerName: '이재원',
@@ -162,9 +163,12 @@ function mockRefundable(): void {
   credit.insertCreditLedgerEntry.mockResolvedValue(900);
   credit.updateUserCreditBalance.mockResolvedValue(true);
   payments.findPaymentsByIds.mockResolvedValue([
-    paymentRecord({ status: 'refunded', refundedAt: '2026-10-23T03:00:00.000Z' }),
+    paymentRecord({
+      status: 'refunded',
+      refundedAt: '2026-10-23T03:00:00.000Z',
+      refundedBy: { adminId: 1, name: '정하늘' },
+    }),
   ]);
-  payments.findRefundCreatedAt.mockResolvedValue(new Date('2026-10-23T03:00:00.000Z'));
   audit.insertAuditLog.mockResolvedValue(31);
 }
 
@@ -217,7 +221,9 @@ describe('SRV-41 결제 내역 · 집계', () => {
       payments.findPaymentIds.mockResolvedValue([5821]);
       payments.findPaymentsByIds.mockResolvedValue([paymentRecord()]);
 
-      const res = await get('/admin/payments?date=2026-10-23&boothId=23&q=2205');
+      const res = await get(
+        '/admin/payments?date=2026-10-23&boothId=23&source=board&refunded=false&q=2205',
+      );
 
       expect(res.status).toBe(200);
       const body = bodyOf<AdminPaymentPage>(res);
@@ -235,6 +241,7 @@ describe('SRV-41 결제 내역 · 집계', () => {
         status: 'completed',
         source: 'board',
         refundedAt: null,
+        refundedBy: null,
       });
       expect(body.items[0].items).toHaveLength(2);
 
@@ -244,7 +251,8 @@ describe('SRV-41 결제 내역 · 집계', () => {
           businessDate: '2026-10-23',
           boothId: 23,
           boothIds: null,
-          status: undefined,
+          source: 'board',
+          refunded: false,
           q: '2205',
         },
         { limit: 20, offset: 0 },
@@ -297,6 +305,19 @@ describe('SRV-41 결제 내역 · 집계', () => {
       const badDate = await get('/admin/payments?date=2026-02-30');
       expect(badDate.status).toBe(400);
       expect(bodyOf<{ fields: Record<string, string> }>(badDate).fields.date).toBeDefined();
+
+      // q 는 학번 · 결제 번호 20자까지예요.
+      const longQuery = await get(`/admin/payments?q=${'1'.repeat(21)}`);
+      expect(longQuery.status).toBe(400);
+      expect(bodyOf<{ fields: Record<string, string> }>(longQuery).fields.q).toBeDefined();
+
+      const badSource = await get('/admin/payments?source=qr');
+      expect(badSource.status).toBe(400);
+      expect(bodyOf<{ fields: Record<string, string> }>(badSource).fields.source).toBeDefined();
+
+      const badRefunded = await get('/admin/payments?refunded=yes');
+      expect(badRefunded.status).toBe(400);
+      expect(bodyOf<{ fields: Record<string, string> }>(badRefunded).fields.refunded).toBeDefined();
     });
 
     it('세션이 없으면 401 UNAUTHORIZED', async () => {
@@ -319,10 +340,32 @@ describe('SRV-41 결제 내역 · 집계', () => {
       expect(res.status).toBe(200);
       const body = bodyOf<AdminPaymentRanking>(res);
       expect(body.date).toBe('2026-10-23');
+      expect(payments.findRanking).toHaveBeenCalledWith(
+        { from: '2026-10-23', to: '2026-10-23' },
+        null,
+      );
       expect(body.items).toEqual([
         { rank: 1, boothId: 7, boothName: '3-1 로제떡볶이', paymentCount: 128, amount: 401500 },
         { rank: 2, boothId: 23, boothName: '2-3 타코야끼', paymentCount: 97, amount: 312600 },
       ]);
+    });
+
+    it('date 를 보내지 않으면 바자회 전체 기간으로 집계하고 응답 date 는 null 이다', async () => {
+      payments.findBazaarEventPeriod.mockResolvedValue({ from: '2026-10-23', to: '2026-10-24' });
+      payments.findRanking.mockResolvedValue([
+        { boothId: 23, boothName: '2-3 타코야끼', paymentCount: 97, amount: 312600 },
+      ]);
+
+      const res = await get('/admin/payments/ranking');
+
+      expect(res.status).toBe(200);
+      const body = bodyOf<AdminPaymentRanking>(res);
+      expect(body.date).toBeNull();
+      expect(payments.findRanking).toHaveBeenCalledWith(
+        { from: '2026-10-23', to: '2026-10-24' },
+        null,
+      );
+      expect(body.items[0]).toMatchObject({ rank: 1, boothId: 23 });
     });
 
     it('반장은 403 NOT_ADMIN (순위는 관리자 · 선생님만)', async () => {
@@ -349,6 +392,7 @@ describe('SRV-41 결제 내역 · 집계', () => {
         id: 5821,
         status: 'refunded',
         refundedAt: '2026-10-23T03:00:00.000Z',
+        refundedBy: { adminId: 1, name: '정하늘' },
         refund: {
           id: 7,
           adminId: 1,
@@ -359,6 +403,9 @@ describe('SRV-41 결제 내역 · 집계', () => {
         },
       });
 
+      // 트랜잭션 안의 조회도 같은 연결을 써요. (풀 고갈 방지)
+      expect(payments.findRefundTarget).toHaveBeenCalledWith({}, 5821);
+      expect(payments.findRefundWindowHours).toHaveBeenCalledWith({});
       // 잠금 순서: 사용자 → 결제 (서버 규칙 15)
       expect(credit.lockUserCredit).toHaveBeenCalledWith({}, 1042);
       expect(payments.lockPaymentForRefund).toHaveBeenCalledWith({}, 5821);
@@ -455,7 +502,7 @@ describe('SRV-41 결제 내역 · 집계', () => {
       expect(payments.markPaymentRefunded).not.toHaveBeenCalled();
     });
 
-    it('환불 가능 기간이 0 이면 기간 제한 없이 환불한다', async () => {
+    it('환불 가능 기간이 0 이어도 무제한으로 보지 않는다 (결제 시각이 지났으면 409)', async () => {
       mockRefundable();
       payments.findRefundWindowHours.mockResolvedValue(0);
       payments.lockPaymentForRefund.mockResolvedValue({
@@ -470,7 +517,39 @@ describe('SRV-41 결제 내역 · 집계', () => {
 
       const res = await refund();
 
-      expect(res.status).toBe(200);
+      expect(res.status).toBe(409);
+      expect(bodyOf<{ refundableUntil: string }>(res).refundableUntil).toBe(
+        '2026-10-01T03:00:00.000Z',
+      );
+      expect(payments.markPaymentRefunded).not.toHaveBeenCalled();
+    });
+
+    it('기한 경계 — 정확히 기한이면 환불하고 1ms 지나면 409', async () => {
+      mockRefundable();
+      const paidAt = new Date('2026-10-23T02:30:00.000Z');
+      const deadline = new Date(paidAt.getTime() + 24 * 60 * 60 * 1000);
+
+      payments.lockPaymentForRefund.mockResolvedValue({
+        id: 5821,
+        userId: 1042,
+        boothId: 23,
+        status: 'completed',
+        totalAmount: 4800,
+        paidAt,
+        dbNow: deadline,
+      });
+      expect((await refund()).status).toBe(200);
+
+      payments.lockPaymentForRefund.mockResolvedValue({
+        id: 5821,
+        userId: 1042,
+        boothId: 23,
+        status: 'completed',
+        totalAmount: 4800,
+        paidAt,
+        dbNow: new Date(deadline.getTime() + 1),
+      });
+      expect((await refund()).status).toBe(409);
     });
 
     it('없는 결제는 404 NOT_FOUND', async () => {
@@ -483,9 +562,9 @@ describe('SRV-41 결제 내역 · 집계', () => {
       expect(credit.lockUserCredit).not.toHaveBeenCalled();
     });
 
-    it('결제 취소 · 환불 권한이 없으면(반장) 403 FORBIDDEN', async () => {
+    it('담당 부스가 없는 계정(반장 플래그 꺼짐)은 403 FORBIDDEN 이고 트랜잭션을 열지 않는다', async () => {
       scope.computeAdminScope.mockResolvedValue(
-        adminScope({ role: 'class_leader', all: false, boothIds: [23], canReviewPayments: false }),
+        adminScope({ role: 'class_leader', all: false, boothIds: [], canReviewPayments: false }),
       );
       scope.hasAdminCapability.mockReturnValue(false);
 
@@ -494,6 +573,62 @@ describe('SRV-41 결제 내역 · 집계', () => {
       expect(res.status).toBe(403);
       expect(bodyOf<{ code: string }>(res).code).toBe('FORBIDDEN');
       expect(transaction.withTransaction).not.toHaveBeenCalled();
+    });
+
+    it('반장은 자기 부스 결제를 환불할 수 있다 (결제 검토 권한이 없어도)', async () => {
+      mockRefundable();
+      scope.computeAdminScope.mockResolvedValue(
+        adminScope({ role: 'class_leader', all: false, boothIds: [23], canReviewPayments: false }),
+      );
+      scope.hasAdminCapability.mockReturnValue(false);
+
+      const res = await refund({ reason: '반장 환불' });
+
+      expect(res.status).toBe(200);
+      expect(payments.insertPaymentRefund).toHaveBeenCalledWith(
+        {},
+        expect.objectContaining({ paymentId: 5821, adminId: 1 }),
+      );
+    });
+
+    it('반장은 다른 부스 결제를 환불할 수 없다 (403 FORBIDDEN)', async () => {
+      mockRefundable();
+      scope.computeAdminScope.mockResolvedValue(
+        adminScope({ role: 'class_leader', all: false, boothIds: [7], canReviewPayments: false }),
+      );
+      scope.hasAdminCapability.mockReturnValue(false);
+      scope.canAccessAdminBooth.mockReturnValue(false);
+
+      const res = await refund({ reason: '남의 부스' });
+
+      expect(res.status).toBe(403);
+      expect(bodyOf<{ code: string }>(res).code).toBe('FORBIDDEN');
+      expect(payments.markPaymentRefunded).not.toHaveBeenCalled();
+    });
+
+    it('본문 없이 POST 해도 기본값(사유 없음)으로 환불한다', async () => {
+      mockRefundable();
+
+      const res = await request(app)
+        .post('/admin/payments/5821/refund')
+        .set('Cookie', SESSION_COOKIE)
+        .set('Origin', ADMIN_WEB)
+        .set('X-CSRF-Token', CSRF_TOKEN);
+
+      expect(res.status).toBe(200);
+      expect(payments.insertPaymentRefund).toHaveBeenCalledWith(
+        {},
+        expect.objectContaining({ reason: null }),
+      );
+    });
+
+    it('사유가 200자를 넘으면 400 VALIDATION_FAILED', async () => {
+      mockRefundable();
+
+      const res = await refund({ reason: 'a'.repeat(201) });
+
+      expect(res.status).toBe(400);
+      expect(bodyOf<{ fields: Record<string, string> }>(res).fields.reason).toBeDefined();
     });
 
     it('경로 id 가 숫자가 아니면 400 VALIDATION_FAILED', async () => {
@@ -521,19 +656,22 @@ describe('SRV-41 결제 내역 · 집계', () => {
 
   describe('GET /admin/payments/export', () => {
     it('BOM · 한국어 헤더로 CSV 를 내려준다 (메뉴는 한 칸에 모아요)', async () => {
-      payments.findPaymentsForExport.mockResolvedValue([
-        paymentRecord(),
-        paymentRecord({
-          id: 5817,
-          no: 30,
-          total: 2000,
-          source: 'print',
-          paidAt: '2026-10-23T02:00:00.000Z',
-          items: [{ menuId: 304, name: '라무네', unitPrice: 2000, quantity: 1, amount: 2000 }],
-        }),
-      ]);
+      payments.findPaymentsForExport.mockResolvedValue({
+        records: [
+          paymentRecord(),
+          paymentRecord({
+            id: 5817,
+            no: 30,
+            total: 2000,
+            source: 'print',
+            paidAt: '2026-10-23T02:00:00.000Z',
+            items: [{ menuId: 304, name: '라무네', unitPrice: 2000, quantity: 1, amount: 2000 }],
+          }),
+        ],
+        next: null,
+      });
 
-      const res = await get('/admin/payments/export?date=2026-10-23');
+      const res = await get('/admin/payments/export?date=2026-10-23&source=board');
 
       expect(res.status).toBe(200);
       expect(res.headers['content-type']).toContain('text/csv');
@@ -554,6 +692,49 @@ describe('SRV-41 결제 내역 · 집계', () => {
         '5821,31,2026-10-23,2-3 타코야끼,이재원,2205,2학년 3반,타코야끼 8알 · 타코야끼 4알,4800,board,completed,2026-10-23T03:12:45.000Z,',
       );
       expect(lines[2]).toContain('라무네,2000,print,completed');
+
+      // 같은 필터를 그대로 넘겨요. (목록 · CSV · total · stats 가 같은 조건)
+      expect(payments.findPaymentsForExport).toHaveBeenCalledWith(
+        {
+          businessDate: '2026-10-23',
+          boothId: undefined,
+          boothIds: null,
+          source: 'board',
+          refunded: undefined,
+          q: undefined,
+        },
+        { limit: 1000, after: undefined },
+      );
+    });
+
+    it('행이 많으면 나눠 읽어 5,000건 뒤도 빠뜨리지 않는다', async () => {
+      const cursor = { paidAt: new Date('2026-10-23T02:00:00.000Z'), id: 4000 };
+
+      payments.findPaymentsForExport
+        .mockResolvedValueOnce({ records: [paymentRecord()], next: cursor })
+        .mockResolvedValueOnce({
+          records: [paymentRecord({ id: 5817, no: 30 })],
+          next: null,
+        });
+
+      const res = await get('/admin/payments/export?date=2026-10-23');
+
+      expect(res.status).toBe(200);
+      expect(payments.findPaymentsForExport).toHaveBeenCalledTimes(2);
+      expect(payments.findPaymentsForExport).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ businessDate: '2026-10-23' }),
+        { limit: 1000, after: cursor },
+      );
+
+      const lines = res.text
+        .replace(/^\uFEFF/, '')
+        .trimEnd()
+        .split('\r\n');
+      // 헤더 + 두 묶음
+      expect(lines).toHaveLength(3);
+      expect(lines[1]).toContain('5821');
+      expect(lines[2]).toContain('5817');
     });
   });
 });

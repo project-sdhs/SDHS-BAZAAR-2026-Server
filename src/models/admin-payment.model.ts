@@ -28,14 +28,17 @@ export type PaymentSource = (typeof PAYMENT_SOURCES)[number];
 export const PAYMENTS_DEFAULT_SIZE = 20;
 export const PAYMENTS_MAX_SIZE = 100;
 
-/** 검색어 길이 (이름 · 학번 · 부스 이름) */
-export const PAYMENT_SEARCH_MAX_LENGTH = 50;
+/** 검색어 길이 (학번 · 결제 번호) — 첨부 openapi 의 `q` 는 최대 20자예요. */
+export const PAYMENT_SEARCH_MAX_LENGTH = 20;
 
 /** 환불 사유 칼럼 길이 (migrations/031 의 reason VARCHAR(200)) */
 export const PAYMENT_REFUND_REASON_MAX_LENGTH = 200;
 
-/** CSV 로 내보내는 최대 행 수 (화면 없이 한 번에 받는 양의 상한) */
-export const PAYMENTS_EXPORT_MAX_ROWS = 5000;
+/**
+ * CSV 로 내보낼 때 한 번에 읽는 행 수 — 상한이 아니라 나눠 읽는 크기예요.
+ * 내보내기는 같은 필터의 **전체** 결과를 페이지 없이 내려야 해서, 끝까지 나눠 읽어요.
+ */
+export const PAYMENTS_EXPORT_BATCH_SIZE = 1000;
 
 /* ─────────────────────────── 쿼리 ─────────────────────────── */
 
@@ -65,10 +68,11 @@ const dateQuery = z
  * - `page` · `size`: 페이지 (기본 1 페이지 · 20건, size 는 1~100)
  * - `date`: 결제일 (기본 오늘 · 한국 날짜)
  * - `boothId`: 부스로 거르기 (담당하지 않는 부스를 콕 집으면 403 FORBIDDEN)
- * - `status`: `completed`(완료) · `refunded`(환불)
- * - `q`: 구매자 이름 · 학번 · 부스 이름 검색 (50자까지)
+ * - `source`: `print`(인쇄 QR) · `board`(메뉴판 QR)
+ * - `refunded`: `true`(환불한 결제) · `false`(환불하지 않은 결제)
+ * - `q`: 학번 또는 결제 번호 검색 (20자까지)
  *
- * **API 문서에 쿼리 표가 없어서** 화면이 필요로 하는 값으로 정했어요. (PR 본문 확인 요청)
+ * 필터 · 검색은 첨부 openapi 의 요청 파라미터 표를 그대로 따라요. (`status` 대신 `refunded`)
  */
 export const adminPaymentsQuery = z.object({
   page: z.coerce
@@ -88,10 +92,16 @@ export const adminPaymentsQuery = z.object({
     .int('boothId 는 1 이상의 정수로 보내 주세요.')
     .min(1, 'boothId 는 1 이상의 정수로 보내 주세요.')
     .optional(),
-  status: z
-    .enum(PAYMENT_STATUSES, {
-      error: 'status 는 completed · refunded 중 하나로 보내 주세요.',
+  source: z
+    .enum(PAYMENT_SOURCES, {
+      error: 'source 는 print · board 중 하나로 보내 주세요.',
     })
+    .optional(),
+  refunded: z
+    .enum(['true', 'false'], {
+      error: 'refunded 는 true · false 중 하나로 보내 주세요.',
+    })
+    .transform((value) => value === 'true')
     .optional(),
   q: z
     .string({ error: 'q 는 문자열로 보내 주세요.' })
@@ -107,7 +117,12 @@ export const adminPaymentsExportQuery = adminPaymentsQuery.omit({ page: true, si
 
 export type AdminPaymentsExportQuery = z.infer<typeof adminPaymentsExportQuery>;
 
-/** GET /admin/payments/ranking 쿼리 — 날짜만 받아요. (기본 오늘) */
+/**
+ * GET /admin/payments/ranking 쿼리 — 날짜만 받아요.
+ *
+ * `date` 를 보내지 않으면 바자회 전체 기간(`bazaar_settings` 의 행사 기간)을 집계하고
+ * 응답의 `date` 는 `null` 이에요. (첨부 openapi 「부스별 순위」)
+ */
 export const adminPaymentsRankingQuery = z.object({ date: dateQuery });
 
 export type AdminPaymentsRankingQuery = z.infer<typeof adminPaymentsRankingQuery>;
@@ -123,22 +138,25 @@ export const adminPaymentIdParams = z.object({
 /**
  * POST /admin/payments/{id}/refund 본문
  *
- * `reason` 은 선택이에요. 남기면 환불 이력(`payment_refunds.reason`)과 관리 기록의 사유로 저장해요.
- * (API 문서에 본문 표가 없어서 정했어요 — PR 본문 확인 요청)
+ * 본문 자체가 선택이에요. (첨부 openapi `requestBody.required: false`)
+ * `reason` 도 선택이고, 남기면 환불 이력(`payment_refunds.reason`)과 관리 기록의 사유로 저장해요.
+ * 본문을 보내지 않으면 기본값(`{}` — 사유 없음)으로 처리해요.
  */
-export const adminPaymentRefundBody = z.object(
-  {
-    reason: z
-      .string({ error: 'reason 은 문자열로 보내 주세요.' })
-      .trim()
-      .max(
-        PAYMENT_REFUND_REASON_MAX_LENGTH,
-        `reason 은 ${PAYMENT_REFUND_REASON_MAX_LENGTH}자까지 적을 수 있어요.`,
-      )
-      .optional(),
-  },
-  { error: '요청 본문은 JSON 객체로 보내 주세요.' },
-);
+export const adminPaymentRefundBody = z
+  .object(
+    {
+      reason: z
+        .string({ error: 'reason 은 문자열로 보내 주세요.' })
+        .trim()
+        .max(
+          PAYMENT_REFUND_REASON_MAX_LENGTH,
+          `reason 은 ${PAYMENT_REFUND_REASON_MAX_LENGTH}자까지 적을 수 있어요.`,
+        )
+        .optional(),
+    },
+    { error: '요청 본문은 JSON 객체로 보내 주세요.' },
+  )
+  .default({});
 
 export type AdminPaymentRefundInput = z.infer<typeof adminPaymentRefundBody>;
 
@@ -187,13 +205,26 @@ export interface AdminPaymentItem {
   source: PaymentSource;
   /** 환불한 시각. 환불하지 않았으면 null */
   refundedAt: string | null;
+  /**
+   * 환불한 관리자. 환불하지 않았으면 null 이고, 환불했으면 `{ adminId, name }` 이에요.
+   * (첨부 openapi `AdminPayment.required` — 별도 `refund` 객체가 이 필드를 대신하지 않아요)
+   */
+  refundedBy: AdminRef | null;
+}
+
+/** 관리자 표시 (API 문서 AdminRef — `refundedBy` · `updatedBy` 와 같은 모양) */
+export interface AdminRef {
+  adminId: number;
+  /** 관리자 표시 이름 (이름이 없으면 이메일) */
+  name: string;
 }
 
 /**
  * 결제 통계 (API 문서 stats)
  *
- * 화면 위쪽의 요약이라 **상태 필터와 상관없이** 같은 날짜 · 부스 · 검색 조건의 결제로 세요.
- * (상태를 `refunded` 로 걸러도 총 결제 수 · 금액은 그대로 보여요)
+ * 목록 · CSV · total 과 **같은 필터**로 세요. (openapi `stats` — 같은 조건 기준)
+ * 그 결과에서 완료 결제 수 · 금액, 완료 결제 중 메뉴판 QR 비율, 환불 결제 수를 계산해요.
+ * `refunded=true` 로 거르면 완료 결제가 0이라 `count` · `amount` · `boardRatio` 는 0 이에요.
  */
 export interface AdminPaymentStats {
   /** 완료 결제 수 */
@@ -224,8 +255,11 @@ export interface AdminPaymentRankingEntry {
 }
 
 export interface AdminPaymentRanking {
-  /** 집계한 결제일 (YYYY-MM-DD, 한국 날짜) */
-  date: string;
+  /**
+   * 집계한 결제일 (YYYY-MM-DD, 한국 날짜).
+   * `date` 를 보내지 않아 바자회 전체 기간을 집계했으면 `null` 이에요.
+   */
+  date: string | null;
   items: AdminPaymentRankingEntry[];
 }
 

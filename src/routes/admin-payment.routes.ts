@@ -9,7 +9,7 @@ import {
 import { requireAdminSession } from '../middlewares/admin-auth.js';
 import {
   loadAdminScope,
-  requireAdminCapability,
+  requireAdminRefundPermission,
   requireAdminRole,
 } from '../middlewares/admin-scope.js';
 import { validateRequest } from '../middlewares/validate-request.js';
@@ -35,7 +35,8 @@ import {
  * 3. 역할 · 권한
  *    - 목록 · CSV: 관리자 · 선생님 · 반장 (반장은 자기 부스만, 다른 부스를 콕 집으면 403 FORBIDDEN)
  *    - 순위: 관리자 · 선생님 (반장은 403 NOT_ADMIN)
- *    - 환불: 결제 취소 · 환불 권한이 있어야 해요 (`canReviewPayments` — 반장은 403 FORBIDDEN)
+ *    - 환불: 관리자 · 결제 검토 권한자(`canReviewPayments`)는 모든 부스, 담당 선생님 · 반장은
+ *      자기 부스 결제만이에요. 다른 부스는 403 FORBIDDEN (ERD `payment_refunds` 처리자)
  * 4. 경로 · 쿼리 · 본문 검증 — 틀린 값은 400 VALIDATION_FAILED (fields)
  * 5. 서비스 — 없는 결제 404 NOT_FOUND, 이미 환불 · 환불 기간 지남 409 CONFLICT
  *
@@ -74,7 +75,7 @@ adminPaymentRouter.get(
 adminPaymentRouter.post(
   '/admin/payments/:id/refund',
   ...guard,
-  requireAdminCapability('payments'),
+  requireAdminRefundPermission(),
   validateRequest({ params: adminPaymentIdParams, body: adminPaymentRefundBody }),
   refundPayment,
 );

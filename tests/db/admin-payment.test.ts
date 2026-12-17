@@ -32,6 +32,7 @@ const created = {
   classIds: [] as number[],
   memberIds: [] as number[],
   adminIds: [] as number[],
+  settingsIds: [] as number[],
 };
 
 function unique(prefix: string): string {
@@ -156,6 +157,17 @@ async function createAdmin(name = '정하늘'): Promise<{ id: number; email: str
   return { id, email, name };
 }
 
+/** 바자회 전체 기간 순위를 보려고 잠깐 넣는 설정 행 (findBazaarEventPeriod 는 가장 최근 행을 봐요) */
+async function createEventPeriod(from: string, to: string): Promise<number> {
+  const id = await insert('bazaar_settings', {
+    event_name: `SRV41 기간 ${unique('period').slice(-8)}`,
+    event_start_date: from,
+    event_end_date: to,
+  });
+  created.settingsIds.push(id);
+  return id;
+}
+
 async function balanceOf(userId: number): Promise<number> {
   const [rows] = await getPool().execute<(RowDataPacket & { credit_balance: number })[]>(
     'SELECT credit_balance FROM users WHERE id = ?',
@@ -237,7 +249,8 @@ function paymentsQuery(overrides: Partial<AdminPaymentsQuery> = {}): AdminPaymen
     size: 20,
     date: BUSINESS_DATE,
     boothId: undefined,
-    status: undefined,
+    source: undefined,
+    refunded: undefined,
     q: undefined,
     ...overrides,
   };
@@ -247,7 +260,8 @@ function exportQuery(overrides: Partial<AdminPaymentsExportQuery> = {}): AdminPa
   return {
     date: BUSINESS_DATE,
     boothId: undefined,
-    status: undefined,
+    source: undefined,
+    refunded: undefined,
     q: undefined,
     ...overrides,
   };
@@ -298,6 +312,7 @@ afterAll(async () => {
   await getPool().query('DELETE FROM classes WHERE id IN (?)', [ids(created.classIds)]);
   await getPool().query('DELETE FROM menus WHERE id IN (?)', [ids(created.menuIds)]);
   await getPool().query('DELETE FROM booths WHERE id IN (?)', [ids(created.boothIds)]);
+  await getPool().query('DELETE FROM bazaar_settings WHERE id IN (?)', [ids(created.settingsIds)]);
 
   await closePool();
 });
@@ -360,6 +375,7 @@ describe('결제 내역 · 집계 (SRV-41)', () => {
       total: 4800,
       source: 'board',
       refundedAt: null,
+      refundedBy: null,
     });
     expect(first?.booth.name).toContain('SRV41 부스 A');
     expect(first?.items).toEqual([
@@ -367,15 +383,27 @@ describe('결제 내역 · 집계 (SRV-41)', () => {
       { menuId: menuA, name: '타코야끼 4알', unitPrice: 1800, quantity: 1, amount: 1800 },
     ]);
 
-    // 상태 필터는 items · total 에만 걸리고 통계는 그대로예요.
-    const refunded = await listPayments(scope, paymentsQuery({ status: 'refunded' }));
+    // refunded 필터는 items · total · stats 모두 같은 조건이에요. (첨부 openapi)
+    const refunded = await listPayments(scope, paymentsQuery({ refunded: true }));
     expect(refunded.total).toBe(1);
     expect(refunded.items[0].status).toBe('refunded');
-    expect(refunded.stats.count).toBe(2);
+    expect(refunded.stats).toEqual({ count: 0, amount: 0, boardRatio: 0, refundCount: 1 });
 
-    // 검색은 구매자 이름 · 학번 · 부스 이름
+    const completed = await listPayments(scope, paymentsQuery({ refunded: false }));
+    expect(completed.total).toBe(2);
+    expect(completed.stats).toEqual({ count: 2, amount: 6800, boardRatio: 0.5, refundCount: 0 });
+
+    // source 필터 — 메뉴판 QR 결제만
+    const boardOnly = await listPayments(scope, paymentsQuery({ source: 'board' }));
+    expect(boardOnly.total).toBe(2);
+
+    // 검색은 학번 또는 결제 번호
     const searched = await listPayments(scope, paymentsQuery({ q: '2205' }));
     expect(searched.total).toBe(3);
+
+    const byPaymentNo = await listPayments(scope, paymentsQuery({ q: '31' }));
+    expect(byPaymentNo.total).toBe(1);
+    expect(byPaymentNo.items[0]).toMatchObject({ no: 31, total: 4800 });
 
     // 순위는 완료 결제만 — 환불된 부스 B 는 빠져요.
     const ranking = await getPaymentRanking(scope, { date: BUSINESS_DATE });
@@ -438,6 +466,12 @@ describe('결제 내역 · 집계 (SRV-41)', () => {
       balanceAfter: before + 4800,
     });
     expect(result.refundedAt).not.toBeNull();
+    expect(result.refundedBy).toEqual({ adminId: admin.id, name: admin.name });
+
+    // 목록에서도 같은 처리자가 보여요. (AdminPayment.required refundedBy)
+    const listed = await listPayments(adminScope, paymentsQuery());
+    const listedPayment = listed.items.find((item) => item.id === paymentId);
+    expect(listedPayment?.refundedBy).toEqual({ adminId: admin.id, name: admin.name });
 
     // 상태 · 환불 이력
     expect(await statusOf(paymentId)).toBe('refunded');
@@ -542,6 +576,168 @@ describe('결제 내역 · 집계 (SRV-41)', () => {
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
 
     expect(await statusOf(paymentId)).toBe('completed');
+  });
+
+  it('날짜 없이 순위를 보면 바자회 전체 기간으로 집계하고 date 는 null 이다', async () => {
+    const classId = await createClass();
+    const userId = trackUser(await createStudent(classId, '오하준'));
+    const boothId = await createBooth(`SRV41 기간순위 ${unique('q').slice(-4)}`);
+    const menuId = await createMenu(boothId, '라무네', 2000);
+
+    await createPayment({
+      userId,
+      boothId,
+      no: 1,
+      total: 2000,
+      status: 'completed',
+      items: [{ menuId, name: '라무네', unitPrice: 2000, quantity: 1, amount: 2000 }],
+    });
+    await createPayment({
+      userId,
+      boothId,
+      no: 2,
+      total: 3000,
+      paidAt: new Date(`${BUSINESS_DATE}T06:00:00.000Z`),
+      items: [{ menuId, name: '라무네', unitPrice: 3000, quantity: 1, amount: 3000 }],
+    });
+    // 다른 날 결제는 바자회 기간 밖이면 빠져야 해요.
+    await createPayment({
+      userId,
+      boothId,
+      no: 3,
+      total: 9000,
+      businessDate: '2026-10-30',
+      paidAt: new Date('2026-10-30T06:00:00.000Z'),
+      items: [{ menuId, name: '라무네', unitPrice: 9000, quantity: 1, amount: 9000 }],
+    });
+
+    // 행사 기간을 10월 23~24일로 둔 설정 행을 잠깐 넣어요.
+    await createEventPeriod('2026-10-23', '2026-10-24');
+
+    const ranking = await getPaymentRanking(adminScope, { date: undefined });
+    const entry = ranking.items.find((item) => item.boothId === boothId);
+
+    expect(ranking.date).toBeNull();
+    expect(entry).toMatchObject({ paymentCount: 2, amount: 5000 });
+  });
+
+  it('담당 부스 결제는 결제 검토 권한이 없는 반장도 환불할 수 있다', async () => {
+    const classId = await createClass();
+    const userId = trackUser(await createStudent(classId, '임지호'));
+    const boothId = await createBooth(`SRV41 반장 부스 ${unique('l').slice(-4)}`);
+    const menuId = await createMenu(boothId, '라무네', 2000);
+    const admin = await createAdmin('반장계정');
+
+    const paymentId = await createPayment({
+      userId,
+      boothId,
+      no: 1,
+      total: 2000,
+      paidAt: new Date(),
+      items: [{ menuId, name: '라무네', unitPrice: 2000, quantity: 1, amount: 2000 }],
+    });
+
+    const result = await refundPayment({
+      admin: { ...admin, role: 'class_leader' },
+      scope: boothScope([boothId]),
+      paymentId,
+    });
+
+    expect(result.status).toBe('refunded');
+    expect(result.refundedBy).toEqual({ adminId: admin.id, name: '반장계정' });
+    expect(await statusOf(paymentId)).toBe('refunded');
+  });
+
+  it('CSV 는 한 번에 읽는 묶음보다 많아도 5,000건 상한 없이 끝까지 내보낸다', async () => {
+    const classId = await createClass();
+    const userId = trackUser(await createStudent(classId, '서지훈'));
+    const boothId = await createBooth(`SRV41 대량 ${unique('e').slice(-4)}`);
+    const businessDate = '2026-10-25';
+    const count = 1001;
+
+    const values: (string | number | Date)[] = [];
+    const tuples: string[] = [];
+
+    for (let no = 1; no <= count; no++) {
+      tuples.push('(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      values.push(
+        userId,
+        boothId,
+        'print',
+        'completed',
+        no,
+        1000,
+        new Date(`${businessDate}T03:00:00.000Z`),
+        businessDate,
+        unique('bulk').padEnd(36, '0').slice(0, 36),
+        'b'.repeat(64),
+      );
+    }
+
+    await getPool().query(
+      `INSERT INTO payments
+         (user_id, booth_id, source, status, payment_no, total_amount, paid_at, business_date, idempotency_key, request_hash)
+       VALUES ${tuples.join(', ')}`,
+      values,
+    );
+
+    const [inserted] = await getPool().execute<(RowDataPacket & { id: number })[]>(
+      'SELECT id FROM payments WHERE booth_id = ? AND business_date = ?',
+      [boothId, businessDate],
+    );
+    created.paymentIds.push(...inserted.map((row) => row.id));
+    expect(inserted).toHaveLength(count);
+
+    // 5,000건 상한이 아니라 묶음(1,000)으로 나눠 읽어 전부 내보내요.
+    const csv = await exportPaymentsCsv(adminScope, exportQuery({ date: businessDate }));
+    const lines = csv
+      .replace(/^\uFEFF/, '')
+      .trimEnd()
+      .split('\r\n');
+
+    expect(lines).toHaveLength(count + 1);
+  });
+
+  it('환불 10건을 동시에 호출해도 풀이 고갈되지 않고 모두 끝난다', async () => {
+    const classId = await createClass();
+    const boothId = await createBooth(`SRV41 동시 ${unique('c').slice(-4)}`);
+    const menuId = await createMenu(boothId, '라무네', 2000);
+    const admin = await createAdmin('동시처리');
+
+    const paymentIds: number[] = [];
+
+    for (let index = 0; index < 10; index++) {
+      const userId = trackUser(await createStudent(classId, `동시${index}`));
+      paymentIds.push(
+        await createPayment({
+          userId,
+          boothId,
+          no: index + 1,
+          total: 2000,
+          paidAt: new Date(),
+          items: [{ menuId, name: '라무네', unitPrice: 2000, quantity: 1, amount: 2000 }],
+        }),
+      );
+    }
+
+    // withTransaction 이 연결을 하나 잡은 뒤 조회가 다른 연결을 빌리면, 여기서 서로를 기다려 멈춰요.
+    const results = await Promise.all(
+      paymentIds.map((paymentId) =>
+        refundPayment({
+          admin: { ...admin, role: 'admin' },
+          scope: adminScope,
+          paymentId,
+        }),
+      ),
+    );
+
+    expect(results).toHaveLength(10);
+    for (const result of results) {
+      expect(result.status).toBe('refunded');
+    }
+    for (const paymentId of paymentIds) {
+      expect(await statusOf(paymentId)).toBe('refunded');
+    }
   });
 
   it('없는 결제는 404 NOT_FOUND', async () => {

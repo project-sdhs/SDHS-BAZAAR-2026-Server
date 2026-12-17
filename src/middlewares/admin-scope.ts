@@ -105,3 +105,25 @@ export function requireAdminCapability(capability: AdminCapability): ScopeHandle
     next();
   };
 }
+
+/**
+ * 환불 요청을 받을 수 있는 계정인지 확인해요. (ERD `payment_refunds` 처리자 설명)
+ *
+ * - 관리자 · 결제 검토 권한자(`canReviewPayments`): 모든 부스
+ * - 담당 부스가 있는 계정(반장 플래그가 켜진 계정): 그 부스만 — 다른 부스는 서비스가 403 으로 막아요
+ *
+ * 결제 하나의 부스는 결제를 읽은 뒤에 알 수 있어서, 여기서는 위 둘 중 하나인지만 보고
+ * "이 결제의 부스"까지는 서비스(`refundPayment`)가 `canAccessAdminBooth` 로 확인해요.
+ */
+export function requireAdminRefundPermission(): ScopeHandler {
+  return (_req, res, next) => {
+    const scope = res.locals.adminScope;
+
+    if (hasAdminCapability(scope, 'payments') || scope.boothIds.length > 0) {
+      next();
+      return;
+    }
+
+    throw new ForbiddenError({ message: '결제 취소 · 환불을 할 권한이 없어요.' });
+  };
+}
