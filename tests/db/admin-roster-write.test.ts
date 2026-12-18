@@ -134,20 +134,37 @@ it('회원 배정, 학번, 반장, 담당 반과 해제를 같은 HTTP 경로에
       [secondEmail],
     );
     try {
-      await setLeader(second.insertId).expect(409);
-      expect((await accounts(user.insertId))[0].disabled_at).toBeNull();
-      const [stillLeader] = await pool.execute<RowDataPacket[]>(
-        'SELECT is_class_leader FROM school_members WHERE email=?',
-        [email],
-      );
-      expect(stillLeader[0].is_class_leader).toBe(1);
-      await pool.execute('UPDATE admin_accounts SET email=?,user_id=? WHERE id=?', [
-        key + '-alias@example.test',
-        second.insertId,
-        collision.insertId,
-      ]);
-      await setLeader(second.insertId).expect(409);
-      expect((await accounts(user.insertId))[0].disabled_at).toBeNull();
+      for (const disabledAt of [null, new Date()]) {
+        for (const sameEmail of [true, false]) {
+          await pool.execute(
+            'UPDATE admin_accounts SET email=?,user_id=?,disabled_at=? WHERE id=?',
+            [
+              sameEmail ? secondEmail : key + '-alias@example.test',
+              sameEmail ? null : second.insertId,
+              disabledAt,
+              collision.insertId,
+            ],
+          );
+          await setLeader(second.insertId).expect(409);
+          expect(await accounts(user.insertId)).toEqual([{ id: original.id, disabled_at: null }]);
+          const [flags] = await pool.execute<RowDataPacket[]>(
+            'SELECT email,is_class_leader FROM school_members WHERE email IN (?,?)',
+            [email, secondEmail],
+          );
+          expect(flags).toHaveLength(2);
+          expect(flags).toEqual(
+            expect.arrayContaining([
+              { email, is_class_leader: 1 },
+              { email: secondEmail, is_class_leader: 0 },
+            ]),
+          );
+          const [matches] = await pool.execute<RowDataPacket[]>(
+            'SELECT id FROM admin_accounts WHERE deleted_at IS NULL AND (email=? OR user_id=?)',
+            [secondEmail, second.insertId],
+          );
+          expect(matches).toEqual([{ id: collision.insertId }]);
+        }
+      }
     } finally {
       await pool.execute('DELETE FROM admin_accounts WHERE id=?', [collision.insertId]);
     }

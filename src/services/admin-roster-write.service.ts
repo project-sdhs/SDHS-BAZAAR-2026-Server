@@ -208,15 +208,15 @@ export async function changeMember(
 async function enableLeader(db: PoolConnection, userId: number, user: MemberRow) {
   if (!user.email) throw new ConflictError({ message: '반장 계정에 사용할 이메일이 없어요.' });
   const [accounts] = await db.execute<
-    (RowDataPacket & { id: number; userId: number | null; role: string; disabled: Date | null })[]
+    (RowDataPacket & { id: number; userId: number | null; role: string })[]
   >(
-    'SELECT id,user_id AS userId,role,disabled_at AS disabled FROM admin_accounts WHERE deleted_at IS NULL AND (user_id=? OR email=?) ORDER BY disabled_at IS NULL DESC, id DESC FOR UPDATE',
+    'SELECT id,user_id AS userId,role FROM admin_accounts WHERE deleted_at IS NULL AND (user_id=? OR email=?) FOR UPDATE',
     [userId, user.email],
   );
   const reusable = accounts.find(
     (account) => account.userId === userId && account.role === 'class_leader',
   );
-  if (accounts.some((account) => !account.disabled && account.id !== reusable?.id))
+  if (accounts.some((account) => account.id !== reusable?.id))
     throw new ConflictError({ message: '이미 사용 중인 백오피스 이메일 또는 사용자예요.' });
   if (reusable) {
     await db.execute('UPDATE admin_accounts SET disabled_at=NULL,email=? WHERE id=?', [
