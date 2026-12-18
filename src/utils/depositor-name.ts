@@ -46,11 +46,22 @@ export function fillDepositorNameRule(rule: string, values: DepositorNameValues)
  * ERD 서버 규칙 6: 공백과 괄호 `(){}[]` 를 지우고 영문은 대문자로 바꿔요.
  * 은행 CSV 는 띄어쓰기 · 괄호 · 영문 대소문자가 다르게 찍히는 일이 많아서
  * (예: `2205 이재원` ↔ `이재원2205`, `V0001 (Test)` ↔ `V0001TEST`)
- * 같은 사람의 입금자명이 같은 값이 되게 맞춰요.
+ * 학번이나 방문 코드는 이름 앞·뒤 순서가 달라도 같은 값이 되게 맞춰요.
  *
  * 은행 CSV(SRV-27 입금 매칭)도 이 함수 하나로 같은 값을 만들어야 자동 매칭이 맞아요.
  */
 export function normalizeDepositorName(name: string): string {
   // 괄호는 지우고 그 안의 글자는 남겨요. (`(주)디지텍` → `주디지텍`)
-  return name.replace(/[\s()[\]{}]+/g, '').toUpperCase();
+  const compact = name.replace(/[\s()[\]{}]+/g, '').toUpperCase();
+  const leadingIdentifier = compact.match(/^((?:V\d{4}|\d{4,8}))(.+)$/);
+  if (leadingIdentifier) {
+    return `${leadingIdentifier[1]}${leadingIdentifier[2]}`;
+  }
+
+  const trailingIdentifier = compact.match(/^(.+?)((?:V\d{4}|\d{4,8}))$/);
+  if (trailingIdentifier) {
+    return `${trailingIdentifier[2]}${trailingIdentifier[1]}`;
+  }
+
+  return compact;
 }

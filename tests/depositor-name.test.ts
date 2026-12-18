@@ -6,7 +6,8 @@ import { fillDepositorNameRule, normalizeDepositorName } from '../src/utils/depo
  * 입금자명 규칙 · 정규화 — ERD 서버 규칙 6 · 17
  *
  * - 규칙: `{studentNo}` · `{name}` · `{depositCode}` 자리표시로 입금자명을 만들어요.
- * - 정규화: 공백과 괄호 `(){}[]` 를 지우고 영문은 대문자로 바꿔요. 은행 CSV(SRV-27)도 이 함수를 써요.
+ * - 정규화: 공백과 괄호 `(){}[]` 를 지우고 영문은 대문자로 바꿔요. 학번·방문 코드는 이름 앞에 고정해요.
+ *   은행 CSV(SRV-27)도 이 함수를 써요.
  */
 
 describe('fillDepositorNameRule', () => {
@@ -37,6 +38,10 @@ describe('normalizeDepositorName (ERD 서버 규칙 6)', () => {
   it('띄어쓰기가 달라도 같은 값이 된다 (`2205 이재원` ↔ `2205이재원`)', () => {
     expect(normalizeDepositorName('2205 이재원')).toBe('2205이재원');
     expect(normalizeDepositorName('2205이재원')).toBe('2205이재원');
+  });
+
+  it('학번이 입금자명 앞이나 뒤에 있어도 같은 값이 된다', () => {
+    expect(normalizeDepositorName('2205 이재원')).toBe(normalizeDepositorName('이재원2205'));
   });
 
   it('괄호는 지우고 그 안의 글자는 남긴다 (`(주) 디지텍` → `주디지텍`)', () => {
