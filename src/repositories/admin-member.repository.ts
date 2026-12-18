@@ -194,6 +194,7 @@ function toAdminMember(row: AdminMemberRow): AdminMemberRecord {
 
 /** 회원 목록 · CSV 가 함께 쓰는 조건 */
 export interface AdminMemberFilter {
+  userId?: number;
   /** 반 범위. null 이면 전체 (관리자 · 선생님) */
   classIds: readonly number[] | null;
   classId?: number | undefined;
@@ -231,6 +232,10 @@ function memberWhere(filter: AdminMemberFilter): {
        ON c.id = sm.class_id
       AND c.deleted_at IS NULL`;
 
+  if (filter.userId !== undefined) {
+    conditions.push('u.id = ?');
+    params.push(filter.userId);
+  }
   if (filter.classIds !== null) {
     if (filter.classIds.length === 0) {
       conditions.push('1 = 0');

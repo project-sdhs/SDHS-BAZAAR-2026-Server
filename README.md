@@ -493,3 +493,17 @@ const paymentId = await withTransaction(async (connection) => {
 - 커밋 메시지는 Conventional Commits: `feat: 부스 목록 API 추가`, `fix: …`, `chore: …`
 
 백오피스(관리자 웹) API는 `requireAdminSession` 을 먼저 연결해요. 쿠키 `sid` 로 Redis 세션을 찾고, 관리자 계정이 삭제 · 사용 중지됐으면 세션과 쿠키를 지워요. 쿠키가 없거나 세션이 만료 · 계정이 막혔으면 401 `UNAUTHORIZED` 예요. POST · PUT · PATCH · DELETE 는 Origin(없으면 Referer)이 `ADMIN_WEB_ORIGINS` 의 백오피스 주소인지, `X-CSRF-Token` 헤더가 세션의 csrfToken 과 같은지까지 확인하고, 아니면 403 `FORBIDDEN` 이에요. 통과하면 컨트롤러에서 `res.locals.admin.account` · `res.locals.admin.session` 을 써요. 로그인(`POST /admin/auth/google`)처럼 세션이 아직 없는 API는 Origin 만 확인하는 `requireAdminOrigin` 을 붙여요. 서버를 켜려면 `.env` 에 `ADMIN_WEB_ORIGINS`(쉼표 구분, 예: `http://localhost:5173`)가 있어야 해요. 브라우저의 preflight(OPTIONS) 요청에는 쿠키가 없으니, CORS 미들웨어가 `requireAdminSession` 보다 먼저 응답을 끝내야 해요.
+
+## 회원·학교 명부 변경 API (SRV-38)
+
+백오피스 세션 쿠키, 허용된 Origin, `X-CSRF-Token`이 필요합니다. 성공 시 반장 지정은 변경된 반을, 나머지 경로는 변경된 회원을 200으로 반환합니다.
+
+| 메서드와 경로                               | JSON 요청 본문                                                                       | 권한          |
+| ------------------------------------------- | ------------------------------------------------------------------------------------ | ------------- |
+| PUT /admin/classes/{id}/leader              | `{"userId":1042}` 지정, `{"userId":null}` 해제                                       | 관리자·선생님 |
+| PUT /admin/members/{userId}/assignment      | 학생은 `{"accountType":"student","classId":8}`, 선생님은 `{"accountType":"teacher"}` | 관리자        |
+| DELETE /admin/members/{userId}/assignment   | 본문 없음                                                                            | 관리자        |
+| PUT /admin/members/{userId}/teacher-classes | `{"classes":[{"classId":8,"homeroom":true}]}`로 전체 교체, 빈 배열로 해제            | 관리자        |
+| PATCH /admin/members/{userId}/student-no    | `{"studentNo":"3192"}`처럼 숫자 4~5자리 문자열, `{"studentNo":null}`로 해제          | 관리자·선생님 |
+
+담당 반 설정에서 대상 회원이 선생님이 아니면 400을, 다른 선생님이 이미 그 반의 담임이면 409를 반환합니다. 반장 지정 시 백오피스 계정이 충돌하면 409를 반환하고 이전 반장을 유지합니다.
